@@ -1333,7 +1333,7 @@ dependencies = [
 
 [[package]]
 name = "reqwest-drive"
-version = "0.13.5-alpha.1"
+version = "0.13.5-alpha.2"
 dependencies = [
  "async-trait",
  "bitcode",

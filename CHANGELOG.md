@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/) and this project adheres to
  (or is loosely based on) Semantic Versioning.
 
+## [0.13.5-alpha.2] - 2026-11-30
+
+### Changed
+
+- Bump `simd-r-drive` (and `simd-r-drive-entry-handle`) from 0.17.3-alpha to 0.17.7-alpha.
+- Bump crate version from 0.13.5-alpha.1 to 0.13.5-alpha.2.
+- Refresh compatible dependencies in `Cargo.lock` (no `Cargo.toml` floor changes except `simd-r-drive`):
+  - `tokio` 1.53.1 -> 1.54.1 (#51)
+  - `rustls` 0.23.45 -> 0.23.46 (indirect, #53)
+  - `bytes` 1.12.1 -> 1.12.2 (#54)
+  - `rand` 0.10.3 -> 0.10.4 (#55)
+  - Drop transitive `dashmap` / `crossbeam-utils` / `lock_api` / `parking_lot_core` / `redox_syscall` / `scopeguard` / `hashbrown` 0.14.5 via `simd-r-drive` update.
+
 ## [0.13.5-alpha.1] - 2026-10-13
 
 ### Changed
