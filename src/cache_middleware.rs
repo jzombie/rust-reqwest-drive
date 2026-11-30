@@ -904,6 +904,47 @@ mod tests {
     }
 
     #[test]
+    fn extract_ttl_uses_default_when_expires_is_in_the_past() {
+        let policy = CachePolicy {
+            default_ttl: Duration::from_secs(600),
+            respect_headers: true,
+            cache_status_override: None,
+        };
+
+        let mut headers = HeaderMap::new();
+        let past_ts = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(120);
+        let past =
+            jiff::fmt::rfc2822::to_string(&past_ts.to_zoned_datetime(jiff::tz::TimeZone::UTC))
+                .expect("past timestamp should format as RFC 2822");
+        headers.insert(
+            "expires",
+            HeaderValue::from_str(&past).expect("expires header should be valid"),
+        );
+
+        assert_eq!(
+            DriveCache::extract_ttl(&headers, &policy),
+            policy.default_ttl
+        );
+    }
+
+    #[test]
+    fn extract_ttl_uses_default_when_expires_is_invalid() {
+        let policy = CachePolicy {
+            default_ttl: Duration::from_secs(600),
+            respect_headers: true,
+            cache_status_override: None,
+        };
+
+        let mut headers = HeaderMap::new();
+        headers.insert("expires", HeaderValue::from_static("not-a-valid-date"));
+
+        assert_eq!(
+            DriveCache::extract_ttl(&headers, &policy),
+            policy.default_ttl
+        );
+    }
+
+    #[test]
     fn exhaustive_cache_key_matrix_no_hash_collisions_for_distinct_keys() {
         let cache = build_cache_for_tests();
 
