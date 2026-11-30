@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/) and this project adheres to
  (or is loosely based on) Semantic Versioning.
 
+## [0.13.5-alpha.2] - 2026-11-30
+
+### Changed
+
+- Bump `simd-r-drive` (and `simd-r-drive-entry-handle`) from 0.17.3-alpha to 0.17.7-alpha.
+- Bump crate version from 0.13.5-alpha.1 to 0.13.5-alpha.2.
+- Replace `chrono` with `jiff` (`chrono` is unmaintained, RUSTSEC-2026-0543).
+- Refresh compatible dependencies in `Cargo.lock` (`Cargo.toml` floor changes: `simd-r-drive`, `chrono` -> `jiff`):
+  - `tokio` 1.53.1 -> 1.54.1 (#51)
+  - `rustls` 0.23.45 -> 0.23.46 (indirect, #53)
+  - `bytes` 1.12.1 -> 1.12.2 (#54)
+  - `rand` 0.10.3 -> 0.10.4 (#55)
+  - Drop transitive `dashmap` / `crossbeam-utils` / `lock_api` / `parking_lot_core` / `redox_syscall` / `scopeguard` / `hashbrown` 0.14.5 via `simd-r-drive` update.
+  - Security refresh (`cargo deny` / `cargo audit`): `rustls-webpki` 0.103.15 -> 0.103.17 (RUSTSEC-2026-0382), `webpki-root-certs` 1.0.6 -> 1.0.12 (RUSTSEC-2026-0383), `url` 2.5.4 -> 2.5.9 (RUSTSEC-2026-0592), `quinn-udp` 0.5.14 -> 0.5.16 (RUSTSEC-2026-0538), `pin-utils` 0.1.0 -> 0.1.1 (RUSTSEC-2026-0441, transitive via `futures-util`, tolerated).
+- CI coverage: single test run with `--no-report` + report-only passes (#56).
+- Add `Expires` header edge-case tests (past / invalid dates) to cover regression.
+
 ## [0.13.5-alpha.1] - 2026-10-13
 
 ### Changed

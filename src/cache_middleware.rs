@@ -3,7 +3,6 @@ use async_trait::async_trait;
 use bitcode::{Decode, Encode};
 use bytes::Bytes;
 use cache_manager::{CacheRoot, ProcessScopedCacheGroup};
-use chrono::{DateTime, Utc};
 use http::{Extensions, HeaderMap, HeaderValue, StatusCode};
 use reqwest::{Request, Response};
 use reqwest_middleware::{Middleware, Next, Result};
@@ -271,17 +270,16 @@ impl DriveCache {
                     // tracing::debug!("Determined cache is expired. now - expected_expiration: {:?}", now - expected_expiration);
                     tracing::debug!(
                         "Cache expires at: {}",
-                        chrono::DateTime::from_timestamp_millis(expected_expiration as i64)
-                            .unwrap()
+                        jiff::Timestamp::from_millisecond(expected_expiration as i64).unwrap()
                     );
                     tracing::debug!(
                         "Expiration timestamp: {}",
-                        chrono::DateTime::from_timestamp_millis(cached.expiration_timestamp as i64)
+                        jiff::Timestamp::from_millisecond(cached.expiration_timestamp as i64)
                             .unwrap()
                     );
                     tracing::debug!(
                         "Now: {}",
-                        chrono::DateTime::from_timestamp_millis(now as i64).unwrap()
+                        jiff::Timestamp::from_millisecond(now as i64).unwrap()
                     );
 
                     store.delete(cache_key_bytes).ok();
@@ -402,11 +400,14 @@ impl DriveCache {
 
         if let Some(expires) = headers.get("expires")
             && let Ok(expires) = expires.to_str()
-            && let Ok(expiry_time) = DateTime::parse_from_rfc2822(expires)
-            && let Some(duration) = expiry_time.timestamp().checked_sub(Utc::now().timestamp())
-            && duration > 0
+            && let Ok(expiry_time) = jiff::fmt::rfc2822::parse(expires)
         {
-            return Duration::from_secs(duration as u64);
+            let duration = expiry_time
+                .timestamp()
+                .duration_since(jiff::Timestamp::now());
+            if duration.as_secs() > 0 {
+                return Duration::from_secs(duration.as_secs() as u64);
+            }
         }
 
         policy.default_ttl
@@ -888,7 +889,10 @@ mod tests {
         };
 
         let mut headers = HeaderMap::new();
-        let future = (Utc::now() + chrono::Duration::seconds(120)).to_rfc2822();
+        let future_ts = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(120);
+        let future =
+            jiff::fmt::rfc2822::to_string(&future_ts.to_zoned_datetime(jiff::tz::TimeZone::UTC))
+                .expect("future timestamp should format as RFC 2822");
         headers.insert(
             "expires",
             HeaderValue::from_str(&future).expect("expires header should be valid"),
@@ -897,6 +901,47 @@ mod tests {
         let ttl = DriveCache::extract_ttl(&headers, &policy);
         assert!(ttl > Duration::from_secs(0));
         assert!(ttl < policy.default_ttl);
+    }
+
+    #[test]
+    fn extract_ttl_uses_default_when_expires_is_in_the_past() {
+        let policy = CachePolicy {
+            default_ttl: Duration::from_secs(600),
+            respect_headers: true,
+            cache_status_override: None,
+        };
+
+        let mut headers = HeaderMap::new();
+        let past_ts = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(120);
+        let past =
+            jiff::fmt::rfc2822::to_string(&past_ts.to_zoned_datetime(jiff::tz::TimeZone::UTC))
+                .expect("past timestamp should format as RFC 2822");
+        headers.insert(
+            "expires",
+            HeaderValue::from_str(&past).expect("expires header should be valid"),
+        );
+
+        assert_eq!(
+            DriveCache::extract_ttl(&headers, &policy),
+            policy.default_ttl
+        );
+    }
+
+    #[test]
+    fn extract_ttl_uses_default_when_expires_is_invalid() {
+        let policy = CachePolicy {
+            default_ttl: Duration::from_secs(600),
+            respect_headers: true,
+            cache_status_override: None,
+        };
+
+        let mut headers = HeaderMap::new();
+        headers.insert("expires", HeaderValue::from_static("not-a-valid-date"));
+
+        assert_eq!(
+            DriveCache::extract_ttl(&headers, &policy),
+            policy.default_ttl
+        );
     }
 
     #[test]
