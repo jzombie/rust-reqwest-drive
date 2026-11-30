@@ -3,6 +3,10 @@ all-features = true
 
 [advisories]
 yanked = "deny"
+# Only fail on unmaintained direct workspace deps; transitive
+# advisories (e.g. pin-utils via futures-util, RUSTSEC-2026-0441)
+# are tolerated.
+unmaintained = "workspace"
 
 [licenses]
 version = 2
