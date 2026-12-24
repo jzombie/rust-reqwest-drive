@@ -26,7 +26,10 @@ use std::sync::Arc;
 /// non-blocking sidecar file lock (`<cache>.lock`) for its lifetime, so a
 /// second open of the same file (in this or another process) fails
 /// immediately with `DataStoreError::Locked` instead of corrupting the
-/// cache; `DriveCache::new` panics on that error. Use separate or
+/// cache; `DriveCache::new` panics on that error. To implement retry
+/// or fallback instead of panicking, open the store with
+/// `simd_r_drive::DataStore::open()` and pass the resulting
+/// `Arc<DataStore>` to `init_cache_with_drive()`. Use separate or
 /// process-scoped files for concurrently running processes.
 ///
 /// # Arguments

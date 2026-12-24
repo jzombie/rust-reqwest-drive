@@ -140,8 +140,12 @@ struct CachedResponse {
 ///   holds it for the store's lifetime. A second open of the same file
 ///   (from another process, or a second handle in the same process) fails
 ///   immediately with `DataStoreError::Locked` instead of corrupting the
-///   store. There is no retry/wait loop; the contention policy (retry,
-///   fall back, or fail) is the caller's.
+///   store. There is no retry/wait loop, and `DriveCache::new` /
+///   `init_cache` panic on contention. To retry or fall back instead,
+///   open the store with `simd_r_drive::DataStore::open()` (which
+///   returns `DataStoreError::Locked` as an `Err`) and pass the
+///   resulting `Arc<DataStore>` to `DriveCache::with_drive_arc()` or
+///   `init_cache_with_drive()`.
 ///
 /// If multiple processes must cache concurrently, use separate or
 /// process-scoped cache files per process. The empty `.lock` sidecar is
@@ -167,7 +171,10 @@ impl DriveCache {
     /// The backing `simd-r-drive` store (since 0.18.0-alpha) holds an exclusive,
     /// non-blocking sidecar lock (`<cache>.lock`) for its lifetime, so
     /// opening the same file again (in this or another process) fails
-    /// rather than racing the live store.
+    /// rather than racing the live store. To handle that contention
+    /// without panicking, open the store with
+    /// `simd_r_drive::DataStore::open()` and pass the resulting
+    /// `Arc<DataStore>` to `DriveCache::with_drive_arc()`.
     ///
     /// # Panics
     ///
@@ -176,7 +183,12 @@ impl DriveCache {
     /// (`DataStoreError::Locked`).
     pub fn new(cache_storage_file: &Path, policy: CachePolicy) -> Self {
         Self {
-            store: Arc::new(DataStore::open(cache_storage_file).unwrap()),
+            store: Arc::new(DataStore::open(cache_storage_file).unwrap_or_else(|err| {
+                panic!(
+                    "Failed to open cache store '{}': {err}",
+                    cache_storage_file.display()
+                )
+            })),
             policy,
             _process_scoped_group: None,
         }
