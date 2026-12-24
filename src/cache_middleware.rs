@@ -132,11 +132,20 @@ struct CachedResponse {
 ///
 /// ## Concurrency model
 ///
-/// - Thread-safe for concurrent access within a single process.
-/// - Not multi-process safe for concurrent access to the same backing file.
+/// - Thread-safe for concurrent access within a single process when
+///   sharing one handle.
+/// - Multi-process access to the same backing file is guarded by
+///   `simd-r-drive` (since 0.18.0-alpha): `DataStore::open()` takes an exclusive,
+///   non-blocking advisory lock on a sidecar `<cache>.lock` file and
+///   holds it for the store's lifetime. A second open of the same file
+///   (from another process, or a second handle in the same process) fails
+///   immediately with `DataStoreError::Locked` instead of corrupting the
+///   store. There is no retry/wait loop; the contention policy (retry,
+///   fall back, or fail) is the caller's.
 ///
-/// If multiple processes need caching, use process-level coordination
-/// (e.g., external locking/ownership) or separate cache files per process.
+/// If multiple processes must cache concurrently, use separate or
+/// process-scoped cache files per process. The empty `.lock` sidecar is
+/// left behind on drop: never delete it while a store holds it open.
 #[derive(Clone)]
 pub struct DriveCache {
     store: Arc<DataStore>,
@@ -154,12 +163,17 @@ impl DriveCache {
     ///
     /// # Concurrency
     ///
-    /// The cache is thread-safe within a process, but the backing file should
-    /// not be shared for concurrent reads/writes across multiple processes.
+    /// The cache is thread-safe within a process when sharing one handle.
+    /// The backing `simd-r-drive` store (since 0.18.0-alpha) holds an exclusive,
+    /// non-blocking sidecar lock (`<cache>.lock`) for its lifetime, so
+    /// opening the same file again (in this or another process) fails
+    /// rather than racing the live store.
     ///
     /// # Panics
     ///
-    /// This function will panic if the `DataStore` fails to initialize.
+    /// This function will panic if the `DataStore` fails to initialize,
+    /// including when the cache file is already locked by a live handle
+    /// (`DataStoreError::Locked`).
     pub fn new(cache_storage_file: &Path, policy: CachePolicy) -> Self {
         Self {
             store: Arc::new(DataStore::open(cache_storage_file).unwrap()),
@@ -209,8 +223,12 @@ impl DriveCache {
     ///
     /// # Concurrency
     ///
-    /// This is thread-safe within a process. Avoid concurrent multi-process
-    /// access to the same underlying store/file.
+    /// This is thread-safe within a process when sharing the supplied
+    /// `Arc<DataStore>`, which already holds `simd-r-drive`'s exclusive,
+    /// non-blocking sidecar lock (`<cache>.lock`, since 0.18.0-alpha) for its
+    /// lifetime. Opening the same file again elsewhere fails immediately
+    /// with `DataStoreError::Locked`; concurrently running processes
+    /// need separate or process-scoped files.
     pub fn with_drive_arc(store: Arc<DataStore>, policy: CachePolicy) -> Self {
         Self {
             store,

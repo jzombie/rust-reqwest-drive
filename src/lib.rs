@@ -21,8 +21,13 @@ use std::sync::Arc;
 ///
 /// ## Concurrency
 ///
-/// Thread-safe within a single process.
-/// Not multi-process safe when multiple processes use the same cache file concurrently.
+/// Thread-safe within a single process when sharing one handle. The
+/// underlying `simd-r-drive` store (since 0.18.0-alpha) holds an exclusive,
+/// non-blocking sidecar file lock (`<cache>.lock`) for its lifetime, so a
+/// second open of the same file (in this or another process) fails
+/// immediately with `DataStoreError::Locked` instead of corrupting the
+/// cache; `DriveCache::new` panics on that error. Use separate or
+/// process-scoped files for concurrently running processes.
 ///
 /// # Arguments
 ///
@@ -60,8 +65,12 @@ pub fn init_cache_process_scoped(policy: CachePolicy) -> io::Result<Arc<DriveCac
 ///
 /// ## Concurrency
 ///
-/// The cache component is thread-safe within a process, but the cache file
-/// should not be shared concurrently across multiple processes.
+/// The cache component is thread-safe within a process when sharing one
+/// handle. The underlying `simd-r-drive` store (since 0.18.0-alpha) holds an
+/// exclusive, non-blocking sidecar lock (`<cache>.lock`) for its lifetime:
+/// a second open of the same file, in this or another process, fails
+/// immediately with `DataStoreError::Locked` (and `DriveCache::new`
+/// panics on it). Use separate or process-scoped files per process.
 ///
 /// # Arguments
 ///
@@ -116,8 +125,12 @@ pub fn init_cache_process_scoped_with_throttle(
 ///
 /// ## Concurrency
 ///
-/// Thread-safe within a process.
-/// Avoid sharing the same underlying store/file concurrently across processes.
+/// Thread-safe within a process when sharing the supplied `Arc<DataStore>`.
+/// That store already holds `simd-r-drive`'s exclusive, non-blocking
+/// sidecar lock (`<cache>.lock`, since 0.18.0-alpha) for its lifetime, so opening
+/// the same file again elsewhere fails immediately with
+/// `DataStoreError::Locked`; concurrent processes need separate or
+/// process-scoped files.
 ///
 /// # Arguments
 ///
@@ -138,8 +151,12 @@ pub fn init_cache_with_drive(store: Arc<DataStore>, policy: CachePolicy) -> Arc<
 ///
 /// ## Concurrency
 ///
-/// Thread-safe within a process.
-/// Avoid concurrent multi-process access to the same backing store/file.
+/// The cache component is thread-safe within a process when sharing the
+/// supplied `Arc<DataStore>`, which holds `simd-r-drive`'s exclusive,
+/// non-blocking sidecar lock (`<cache>.lock`, since 0.18.0-alpha) for its
+/// lifetime. Opening the same file again elsewhere fails immediately
+/// with `DataStoreError::Locked`; concurrent processes need separate
+/// or process-scoped files.
 ///
 /// # Arguments
 ///
