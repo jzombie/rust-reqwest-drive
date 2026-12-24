@@ -210,17 +210,26 @@ impl DriveCache {
             env!("CARGO_PKG_NAME"),
         )?);
         let cache_storage_file = scoped_group.touch_thread_entry("cache_storage.bin")?;
-        let store = DataStore::open(&cache_storage_file).map_err(|err| {
-            io::Error::other(format!(
-                "failed to open DataStore at {}: {err}",
-                cache_storage_file.display()
-            ))
-        })?;
+        let store = Self::open_store(&cache_storage_file)?;
 
         Ok(Self {
             store: Arc::new(store),
             policy,
             _process_scoped_group: Some(scoped_group),
+        })
+    }
+
+    fn open_store(cache_storage_file: &Path) -> io::Result<DataStore> {
+        DataStore::open(cache_storage_file).map_err(|err| {
+            let message = err.to_string();
+            let kind = io::Error::from(err).kind();
+            io::Error::new(
+                kind,
+                format!(
+                    "failed to open DataStore at {}: {message}",
+                    cache_storage_file.display()
+                ),
+            )
         })
     }
 
@@ -871,6 +880,87 @@ mod tests {
             .read(cache_key_bytes)
             .expect("read cache key after eviction");
         assert!(stored.is_none(), "expired key should be evicted");
+    }
+
+    #[tokio::test]
+    async fn is_cached_evicts_expired_entry_when_respecting_headers() {
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(std::io::sink)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let temp_dir = TempDir::new().expect("failed to create temp dir");
+        let cache_path = temp_dir.path().join("cache_expired_headers.bin");
+        let cache = DriveCache::new(
+            &cache_path,
+            CachePolicy {
+                default_ttl: Duration::from_secs(60),
+                respect_headers: true,
+                cache_status_override: None,
+            },
+        );
+
+        let request = build_request(
+            Method::GET,
+            "https://example.test/expired-headers",
+            &[("accept", Some("application/json"))],
+        );
+        let cache_key = cache.generate_cache_key(&request);
+        let cache_key_bytes = cache_key.as_bytes();
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time went backwards")
+            .as_millis() as u64;
+
+        let cached = CachedResponse {
+            status: 200,
+            headers: vec![("cache-control".to_string(), b"max-age=0".to_vec())],
+            body: b"stale".to_vec(),
+            expiration_timestamp: now.saturating_sub(1_000),
+        };
+
+        let serialized = bitcode::encode(&cached);
+        cache
+            .store
+            .as_ref()
+            .write(cache_key_bytes, serialized.as_slice())
+            .expect("write cached entry");
+
+        assert!(!cache.is_cached(&request).await);
+        let stored = cache
+            .store
+            .as_ref()
+            .read(cache_key_bytes)
+            .expect("read cache key after eviction");
+        assert!(stored.is_none(), "expired key should be evicted");
+    }
+
+    #[test]
+    fn open_store_returns_io_error_when_locked() {
+        let temp_dir = TempDir::new().expect("failed to create temp dir");
+        let cache_path = temp_dir.path().join("cache_open_store_locked.bin");
+
+        let holder = DriveCache::new(&cache_path, CachePolicy::default());
+        match DriveCache::open_store(&cache_path) {
+            Ok(_) => panic!("second open should fail while the first store is live"),
+            Err(err) => {
+                assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+                let message = err.to_string();
+                assert!(
+                    message.contains("failed to open DataStore"),
+                    "unexpected error: {message}"
+                );
+                assert!(
+                    message.contains("cache_open_store_locked.bin.lock"),
+                    "error should name the sidecar lock file: {message}"
+                );
+            }
+        }
+
+        drop(holder);
+        let _store = DriveCache::open_store(&cache_path)
+            .expect("open should succeed after the holder is dropped");
     }
 
     #[test]
