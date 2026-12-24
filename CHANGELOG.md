@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/) and this project adheres to
  (or is loosely based on) Semantic Versioning.
 
+## [0.13.5-alpha.3] - 2026-12-24
+
+### Added
+
+- Single-writer file locking for cache files, via `simd-r-drive` 0.18.0-alpha: opening a cache now takes an exclusive, non-blocking lock on a `<cache>.lock` sidecar file (such as `cache_storage.bin.lock`) and holds it while the cache is open, so another process (or a second handle in the same process) opening the same file fails immediately instead of risking cache corruption. `DriveCache::new` and `init_cache` panic on that contention, so use separate or process-scoped cache files when multiple processes need to run at the same time.
+
+### Changed
+
+- Bump `simd-r-drive` (and `simd-r-drive-entry-handle`) to 0.18.0-alpha and refresh other dependencies.
+- No public API changes.
+
 ## [0.13.5-alpha.2] - 2026-11-30
 
 ### Changed
