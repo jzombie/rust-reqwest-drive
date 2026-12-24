@@ -5,7 +5,7 @@ use reqwest_drive::{
     init_client_with_cache_and_throttle, init_throttle,
 };
 use reqwest_middleware::ClientBuilder;
-use simd_r_drive::DataStore;
+use simd_r_drive::{DataStore, DataStoreError};
 use std::env;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1458,4 +1458,82 @@ async fn test_init_throttle_without_store_retries_then_succeeds() {
         min_expected,
         elapsed
     );
+}
+
+#[test]
+fn test_cache_file_lock_contention_fails_fast() {
+    let temp_dir = TempDir::new().unwrap();
+    let cache_path = temp_dir.path().join("cache_locked.bin");
+
+    let _first = init_cache(&cache_path, CachePolicy::default());
+    assert!(
+        DataStore::lock_path_for(&cache_path).exists(),
+        "sidecar lock file should exist while the cache is open"
+    );
+
+    // Opening the store directly surfaces contention as a typed error.
+    match DataStore::open(&cache_path) {
+        Err(DataStoreError::Locked(locked_path)) => assert_eq!(locked_path, cache_path),
+        Err(other) => panic!("expected DataStoreError::Locked, got: {other}"),
+        Ok(_) => panic!("second open should have failed with Locked"),
+    }
+
+    // init_cache panics instead, and its message should use Display so
+    // the contended sidecar lock file is named.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _second = init_cache(&cache_path, CachePolicy::default());
+    }));
+    let payload = result.expect_err("second init_cache should panic while the first cache is live");
+    let message = payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+        .unwrap_or_default();
+    assert!(
+        message.contains("Failed to open cache store"),
+        "unexpected panic message: {message}"
+    );
+    assert!(
+        message.contains("cache_locked.bin.lock"),
+        "panic should name the sidecar lock file: {message}"
+    );
+}
+
+#[tokio::test]
+async fn test_cache_file_lock_released_on_drop_after_cached_requests() {
+    let temp_dir = TempDir::new().unwrap();
+    let cache_path = temp_dir.path().join("cache_lock_release.bin");
+
+    let mock_server = MockServer::start().await;
+
+    let response_template = ResponseTemplate::new(200)
+        .set_body_string("lock release response")
+        .insert_header("Cache-Control", "max-age=60");
+
+    Mock::given(wiremock::matchers::method("GET"))
+        .respond_with(response_template.clone())
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    {
+        let cache = init_cache(&cache_path, CachePolicy::default());
+        let client = ClientBuilder::new(reqwest::Client::new())
+            .with_arc(cache.clone())
+            .build();
+
+        let url = mock_server.uri();
+        let first_body = client.get(&url).send().await.unwrap().text().await.unwrap();
+        let second_body = client.get(&url).send().await.unwrap().text().await.unwrap();
+
+        assert_eq!(first_body, "lock release response");
+        assert_eq!(second_body, "lock release response");
+
+        drop(client);
+        drop(cache);
+    }
+
+    // Dropping the cache releases the sidecar lock, so the same path
+    // can be opened again.
+    let _reopened = init_cache(&cache_path, CachePolicy::default());
 }

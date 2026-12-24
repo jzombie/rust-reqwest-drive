@@ -132,11 +132,24 @@ struct CachedResponse {
 ///
 /// ## Concurrency model
 ///
-/// - Thread-safe for concurrent access within a single process.
-/// - Not multi-process safe for concurrent access to the same backing file.
+/// - Thread-safe for concurrent access within a single process when
+///   sharing one handle.
+/// - Multi-process access to the same backing file is guarded by
+///   `simd-r-drive` (since 0.18.0-alpha): `DataStore::open()` takes an exclusive,
+///   non-blocking advisory lock on a sidecar `<cache>.lock` file and
+///   holds it for the store's lifetime. A second open of the same file
+///   (from another process, or a second handle in the same process) fails
+///   immediately with `DataStoreError::Locked` instead of corrupting the
+///   store. There is no retry/wait loop, and `DriveCache::new` /
+///   `init_cache` panic on contention. To retry or fall back instead,
+///   open the store with `simd_r_drive::DataStore::open()` (which
+///   returns `DataStoreError::Locked` as an `Err`) and pass the
+///   resulting `Arc<DataStore>` to `DriveCache::with_drive_arc()` or
+///   `init_cache_with_drive()`.
 ///
-/// If multiple processes need caching, use process-level coordination
-/// (e.g., external locking/ownership) or separate cache files per process.
+/// If multiple processes must cache concurrently, use separate or
+/// process-scoped cache files per process. The empty `.lock` sidecar is
+/// left behind on drop: never delete it while a store holds it open.
 #[derive(Clone)]
 pub struct DriveCache {
     store: Arc<DataStore>,
@@ -154,15 +167,28 @@ impl DriveCache {
     ///
     /// # Concurrency
     ///
-    /// The cache is thread-safe within a process, but the backing file should
-    /// not be shared for concurrent reads/writes across multiple processes.
+    /// The cache is thread-safe within a process when sharing one handle.
+    /// The backing `simd-r-drive` store (since 0.18.0-alpha) holds an exclusive,
+    /// non-blocking sidecar lock (`<cache>.lock`) for its lifetime, so
+    /// opening the same file again (in this or another process) fails
+    /// rather than racing the live store. To handle that contention
+    /// without panicking, open the store with
+    /// `simd_r_drive::DataStore::open()` and pass the resulting
+    /// `Arc<DataStore>` to `DriveCache::with_drive_arc()`.
     ///
     /// # Panics
     ///
-    /// This function will panic if the `DataStore` fails to initialize.
+    /// This function will panic if the `DataStore` fails to initialize,
+    /// including when the cache file is already locked by a live handle
+    /// (`DataStoreError::Locked`).
     pub fn new(cache_storage_file: &Path, policy: CachePolicy) -> Self {
         Self {
-            store: Arc::new(DataStore::open(cache_storage_file).unwrap()),
+            store: Arc::new(DataStore::open(cache_storage_file).unwrap_or_else(|err| {
+                panic!(
+                    "Failed to open cache store '{}': {err}",
+                    cache_storage_file.display()
+                )
+            })),
             policy,
             _process_scoped_group: None,
         }
@@ -184,17 +210,26 @@ impl DriveCache {
             env!("CARGO_PKG_NAME"),
         )?);
         let cache_storage_file = scoped_group.touch_thread_entry("cache_storage.bin")?;
-        let store = DataStore::open(&cache_storage_file).map_err(|err| {
-            io::Error::other(format!(
-                "failed to open DataStore at {}: {err}",
-                cache_storage_file.display()
-            ))
-        })?;
+        let store = Self::open_store(&cache_storage_file)?;
 
         Ok(Self {
             store: Arc::new(store),
             policy,
             _process_scoped_group: Some(scoped_group),
+        })
+    }
+
+    fn open_store(cache_storage_file: &Path) -> io::Result<DataStore> {
+        DataStore::open(cache_storage_file).map_err(|err| {
+            let message = err.to_string();
+            let kind = io::Error::from(err).kind();
+            io::Error::new(
+                kind,
+                format!(
+                    "failed to open DataStore at {}: {message}",
+                    cache_storage_file.display()
+                ),
+            )
         })
     }
 
@@ -209,8 +244,12 @@ impl DriveCache {
     ///
     /// # Concurrency
     ///
-    /// This is thread-safe within a process. Avoid concurrent multi-process
-    /// access to the same underlying store/file.
+    /// This is thread-safe within a process when sharing the supplied
+    /// `Arc<DataStore>`, which already holds `simd-r-drive`'s exclusive,
+    /// non-blocking sidecar lock (`<cache>.lock`, since 0.18.0-alpha) for its
+    /// lifetime. Opening the same file again elsewhere fails immediately
+    /// with `DataStoreError::Locked`; concurrently running processes
+    /// need separate or process-scoped files.
     pub fn with_drive_arc(store: Arc<DataStore>, policy: CachePolicy) -> Self {
         Self {
             store,
@@ -841,6 +880,87 @@ mod tests {
             .read(cache_key_bytes)
             .expect("read cache key after eviction");
         assert!(stored.is_none(), "expired key should be evicted");
+    }
+
+    #[tokio::test]
+    async fn is_cached_evicts_expired_entry_when_respecting_headers() {
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(std::io::sink)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let temp_dir = TempDir::new().expect("failed to create temp dir");
+        let cache_path = temp_dir.path().join("cache_expired_headers.bin");
+        let cache = DriveCache::new(
+            &cache_path,
+            CachePolicy {
+                default_ttl: Duration::from_secs(60),
+                respect_headers: true,
+                cache_status_override: None,
+            },
+        );
+
+        let request = build_request(
+            Method::GET,
+            "https://example.test/expired-headers",
+            &[("accept", Some("application/json"))],
+        );
+        let cache_key = cache.generate_cache_key(&request);
+        let cache_key_bytes = cache_key.as_bytes();
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time went backwards")
+            .as_millis() as u64;
+
+        let cached = CachedResponse {
+            status: 200,
+            headers: vec![("cache-control".to_string(), b"max-age=0".to_vec())],
+            body: b"stale".to_vec(),
+            expiration_timestamp: now.saturating_sub(1_000),
+        };
+
+        let serialized = bitcode::encode(&cached);
+        cache
+            .store
+            .as_ref()
+            .write(cache_key_bytes, serialized.as_slice())
+            .expect("write cached entry");
+
+        assert!(!cache.is_cached(&request).await);
+        let stored = cache
+            .store
+            .as_ref()
+            .read(cache_key_bytes)
+            .expect("read cache key after eviction");
+        assert!(stored.is_none(), "expired key should be evicted");
+    }
+
+    #[test]
+    fn open_store_returns_io_error_when_locked() {
+        let temp_dir = TempDir::new().expect("failed to create temp dir");
+        let cache_path = temp_dir.path().join("cache_open_store_locked.bin");
+
+        let holder = DriveCache::new(&cache_path, CachePolicy::default());
+        match DriveCache::open_store(&cache_path) {
+            Ok(_) => panic!("second open should fail while the first store is live"),
+            Err(err) => {
+                assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+                let message = err.to_string();
+                assert!(
+                    message.contains("failed to open DataStore"),
+                    "unexpected error: {message}"
+                );
+                assert!(
+                    message.contains("cache_open_store_locked.bin.lock"),
+                    "error should name the sidecar lock file: {message}"
+                );
+            }
+        }
+
+        drop(holder);
+        let _store = DriveCache::open_store(&cache_path)
+            .expect("open should succeed after the holder is dropped");
     }
 
     #[test]
