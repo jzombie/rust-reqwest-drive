@@ -656,6 +656,45 @@ mod tests {
     }
 
     #[test]
+    fn throttle_policy_builders_set_each_field() {
+        let policy = ThrottlePolicy::new()
+            .with_base_delay_ms(11)
+            .with_adaptive_jitter_ms(22)
+            .with_max_concurrent(33)
+            .with_max_retries(44)
+            .with_retry_on(RetryOn::Transient)
+            .with_retry_backoff_ms(Some(55))
+            .with_respect_retry_after(false)
+            .with_max_backoff_ms(Some(66))
+            .with_max_retry_after_ms(None);
+
+        assert_eq!(policy.base_delay_ms, 11);
+        assert_eq!(policy.adaptive_jitter_ms, 22);
+        assert_eq!(policy.max_concurrent, 33);
+        assert_eq!(policy.max_retries, 44);
+        assert!(matches!(policy.retry_on, RetryOn::Transient));
+        assert_eq!(policy.retry_backoff_ms, Some(55));
+        assert!(!policy.respect_retry_after);
+        assert_eq!(policy.max_backoff_ms, Some(66));
+        assert_eq!(policy.max_retry_after_ms, None);
+
+        // `None` backoff base falls back to `base_delay_ms` again.
+        let policy = policy.with_retry_backoff_ms(None);
+        assert_eq!(policy.retry_backoff_ms, None);
+    }
+
+    #[test]
+    fn retry_types_debug_formatting() {
+        assert_eq!(format!("{:?}", RetryOn::AnyFailure), "AnyFailure");
+        assert_eq!(format!("{:?}", RetryOn::Transient), "Transient");
+        assert_eq!(format!("{:?}", RetryFn::new(|_| true)), "RetryFn(..)");
+
+        let custom = format!("{:?}", RetryOn::custom_fn(|_| true));
+        assert!(custom.contains("Custom"), "unexpected Debug: {custom}");
+        assert!(custom.contains("RetryFn"), "unexpected Debug: {custom}");
+    }
+
+    #[test]
     fn backoff_starts_at_one_base_and_doubles() {
         let policy = ThrottlePolicy {
             adaptive_jitter_ms: 0,
@@ -837,6 +876,15 @@ mod tests {
             headers.insert(http::header::RETRY_AFTER, value.parse().unwrap());
             assert_eq!(retry_after_delay(&headers), None, "value: {value:?}");
         }
+
+        // A header value that is not visible ASCII fails `to_str()` and is
+        // likewise ignored rather than causing an error.
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::RETRY_AFTER,
+            http::HeaderValue::from_bytes(&[0xff]).unwrap(),
+        );
+        assert_eq!(retry_after_delay(&headers), None);
     }
 
     #[test]
@@ -887,6 +935,16 @@ mod tests {
         assert!(!RetryOn::custom(Always).should_retry(&ctx));
         assert!(!RetryOn::AnyFailure.should_retry(&ctx));
         assert!(!RetryOn::Transient.should_retry(&ctx));
+
+        // The same predicate *is* consulted (and obeyed) for a failure.
+        let failed = Ok(response_with_status(500));
+        let failure_ctx = RetryContext {
+            request: &request,
+            attempt: 0,
+            max_retries: 3,
+            result: &failed,
+        };
+        assert!(RetryOn::custom(Always).should_retry(&failure_ctx));
     }
 
     #[test]
@@ -955,6 +1013,40 @@ mod tests {
             result: &result,
         };
 
+        assert!(!RetryOn::Transient.should_retry(&ctx));
+    }
+
+    #[tokio::test]
+    async fn transient_does_not_retry_builder_or_status_errors() {
+        let request = request_with_method(reqwest::Method::GET);
+
+        // A request-builder failure (invalid header value) is deterministic.
+        let builder_error = reqwest::Client::new()
+            .get("https://example.test/")
+            .header("x-test", "bad\nvalue")
+            .build()
+            .unwrap_err();
+        assert!(builder_error.is_builder(), "{builder_error:?}");
+        let result = Err(Error::Reqwest(builder_error));
+        let ctx = RetryContext {
+            request: &request,
+            attempt: 0,
+            max_retries: 3,
+            result: &result,
+        };
+        assert!(!RetryOn::Transient.should_retry(&ctx));
+
+        // A status error (produced by `error_for_status`) is likewise not a
+        // transient transport failure.
+        let status_error = response_with_status(500).error_for_status().unwrap_err();
+        assert!(status_error.is_status(), "{status_error:?}");
+        let result = Err(Error::Reqwest(status_error));
+        let ctx = RetryContext {
+            request: &request,
+            attempt: 0,
+            max_retries: 3,
+            result: &result,
+        };
         assert!(!RetryOn::Transient.should_retry(&ctx));
     }
 

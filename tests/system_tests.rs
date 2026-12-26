@@ -886,6 +886,62 @@ async fn test_transient_retries_idempotent_only() {
 }
 
 #[tokio::test]
+async fn test_transient_does_not_retry_redirect_errors() {
+    let mock_server = MockServer::start().await;
+
+    let counter = Arc::new(AtomicUsize::new(0));
+    let counter_clone = Arc::clone(&counter);
+
+    // Endless redirect loop back to itself.
+    Mock::given(wiremock::matchers::path("/loop"))
+        .and(wiremock::matchers::method("GET"))
+        .respond_with(move |_: &wiremock::Request| {
+            counter_clone.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(302).insert_header("Location", "/loop")
+        })
+        .mount(&mock_server)
+        .await;
+
+    // The inner client follows at most 2 redirects, so one attempt by the
+    // middleware produces 3 server hits (initial + 2 follows) before
+    // `reqwest` raises a redirect-policy error. `Transient` must not retry
+    // that deterministic error, however many retries remain.
+    let inner_client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::limited(2))
+        .build()
+        .unwrap();
+
+    let throttle_policy = ThrottlePolicy {
+        base_delay_ms: 0,
+        adaptive_jitter_ms: 0,
+        max_concurrent: 1,
+        max_retries: 3,
+        retry_backoff_ms: Some(1),
+        retry_on: RetryOn::Transient,
+        ..ThrottlePolicy::default()
+    };
+
+    let throttle = init_throttle(throttle_policy);
+    let client = ClientBuilder::new(inner_client).with_arc(throttle).build();
+
+    let error = client
+        .get(format!("{}/loop", mock_server.uri()))
+        .send()
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(&error, reqwest_middleware::Error::Reqwest(err) if err.is_redirect()),
+        "expected a redirect error, got: {error:?}"
+    );
+    assert_eq!(
+        counter.load(Ordering::SeqCst),
+        3,
+        "redirect error must not be retried by `Transient`"
+    );
+}
+
+#[tokio::test]
 async fn test_retry_backoff_ms_is_decoupled_from_base_delay() {
     let mock_server = MockServer::start().await;
     let counter = Arc::new(AtomicUsize::new(0));
