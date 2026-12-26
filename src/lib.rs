@@ -10,7 +10,9 @@ mod cache_middleware;
 pub use cache_middleware::{CacheBust, CacheBypass, CachePolicy, DriveCache};
 
 mod throttle_middleware;
-pub use throttle_middleware::{DriveThrottleBackoff, ThrottlePolicy};
+pub use throttle_middleware::{
+    DriveThrottleBackoff, RetryFn, RetryOn, RetryPredicate, ThrottlePolicy,
+};
 
 use simd_r_drive::DataStore;
 use std::sync::Arc;
@@ -211,6 +213,7 @@ pub fn init_cache_with_drive_and_throttle(
 ///         adaptive_jitter_ms: 100,
 ///         max_concurrent: 2,
 ///         max_retries: 2,
+///         ..ThrottlePolicy::default()
 ///     });
 ///
 ///     let client = ClientBuilder::new(reqwest::Client::new())
@@ -264,6 +267,7 @@ pub fn init_throttle(throttle_policy: ThrottlePolicy) -> Arc<DriveThrottleBackof
 ///         adaptive_jitter_ms: 100,
 ///         max_concurrent: 2,
 ///         max_retries: 2,
+///         ..ThrottlePolicy::default()
 ///     };
 ///
 ///     let (cache, throttle) = init_cache_with_throttle(&cache_path, cache_policy, throttle_policy);

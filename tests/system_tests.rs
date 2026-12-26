@@ -1,5 +1,5 @@
 use reqwest_drive::{
-    CacheBust, CacheBypass, CachePolicy, ThrottlePolicy, init_cache, init_cache_process_scoped,
+    CacheBust, CacheBypass, CachePolicy, RetryFn, RetryOn, ThrottlePolicy, init_cache, init_cache_process_scoped,
     init_cache_process_scoped_with_throttle, init_cache_with_drive,
     init_cache_with_drive_and_throttle, init_cache_with_throttle,
     init_client_with_cache_and_throttle, init_throttle,
@@ -160,6 +160,7 @@ async fn test_init_cache_process_scoped_with_throttle() {
             adaptive_jitter_ms: 0,
             max_concurrent: 1,
             max_retries: 0,
+            ..ThrottlePolicy::default()
         },
     )
     .expect("failed to initialize process-scoped cache with throttle");
@@ -317,6 +318,7 @@ async fn test_throttling_behavior() {
         adaptive_jitter_ms: 100, // Allow up to 100ms jitter
         max_concurrent: 1,       // Only allow 1 request at a time
         max_retries: 0,          // No retries needed
+        ..ThrottlePolicy::default()
     };
 
     let (_, throttle) = init_cache_with_throttle(&cache_path, cache_policy, throttle_policy);
@@ -449,6 +451,7 @@ async fn test_backoff_on_server_error() {
         adaptive_jitter_ms: 50, // Small random jitter
         max_concurrent: 1,      // Only allow 1 request at a time
         max_retries: 2,         // Allow up to 2 retries
+        ..ThrottlePolicy::default()
     };
 
     let (_, throttle) = init_cache_with_throttle(&cache_path, cache_policy, throttle_policy);
@@ -473,7 +476,7 @@ async fn test_backoff_on_server_error() {
         response.status()
     );
 
-    // Verify backoff delay was applied (exponential delay: ~200ms + jitter)
+    // Verify backoff delay was applied (exponential delay: ~100ms + ~200ms + jitter)
     let min_expected_delay = Duration::from_millis(200); // Minimum expected delay
     let max_expected_delay = Duration::from_millis(800); // Allow for jitter and retry overhead
 
@@ -526,6 +529,7 @@ async fn test_backoff_with_eventual_success() {
         adaptive_jitter_ms: 50, // Small random jitter
         max_concurrent: 1,      // Only allow 1 request at a time
         max_retries: 2,         // Allow 2 retries (3 total attempts)
+        ..ThrottlePolicy::default()
     };
 
     let (_, throttle) = init_cache_with_throttle(&cache_path, cache_policy, throttle_policy);
@@ -551,10 +555,10 @@ async fn test_backoff_with_eventual_success() {
     );
 
     // Expected minimum total delay:
-    // 1st retry delay = ~200ms
-    // 2nd retry delay = ~400ms
-    // (Total: ~600ms)
-    let min_expected_delay = Duration::from_millis(500); // Slightly relaxed
+    // 1st retry delay = ~100ms
+    // 2nd retry delay = ~200ms
+    // (Total: ~300ms, plus the initial 100ms request delay)
+    let min_expected_delay = Duration::from_millis(300); // Slightly relaxed
     let max_expected_delay = Duration::from_millis(1200); // Allow for jitter
 
     // Ensure total delay falls within expected range
@@ -578,6 +582,137 @@ async fn test_backoff_with_eventual_success() {
         3,
         "Expected exactly 3 requests (2 failures + 1 success), but got {}",
         request_counter.load(Ordering::SeqCst)
+    );
+}
+
+#[tokio::test]
+async fn test_custom_retry_predicate_limits_retries() {
+    let mock_server = MockServer::start().await;
+
+    // A 404 is a client error and the predicate below only retries server
+    // errors and transport failures, so exactly one request must be made.
+    Mock::given(wiremock::matchers::method("GET"))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    let throttle_policy = ThrottlePolicy {
+        base_delay_ms: 1,
+        adaptive_jitter_ms: 0,
+        max_concurrent: 1,
+        max_retries: 3,
+        retry_on: RetryOn::Custom(RetryFn::new(|result| {
+            result
+                .as_ref()
+                .map(|response| response.status().is_server_error())
+                .unwrap_or(true)
+        })),
+        ..ThrottlePolicy::default()
+    };
+
+    let throttle = init_throttle(throttle_policy);
+
+    let client = ClientBuilder::new(reqwest::Client::new())
+        .with_arc(throttle)
+        .build();
+
+    let response = client
+        .get(format!("{}/client-error", mock_server.uri()))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), 404);
+}
+
+#[tokio::test]
+async fn test_retry_after_header_extends_backoff() {
+    let mock_server = MockServer::start().await;
+
+    let request_counter = Arc::new(AtomicUsize::new(0));
+    let counter_clone = request_counter.clone();
+
+    // First request is rate limited with a 1s `Retry-After`, the second succeeds.
+    Mock::given(wiremock::matchers::method("GET"))
+        .respond_with(move |_: &wiremock::Request| {
+            if counter_clone.fetch_add(1, Ordering::SeqCst) == 0 {
+                ResponseTemplate::new(429).insert_header("Retry-After", "1")
+            } else {
+                ResponseTemplate::new(200)
+            }
+        })
+        .expect(2)
+        .mount(&mock_server)
+        .await;
+
+    let throttle_policy = ThrottlePolicy {
+        base_delay_ms: 0,
+        adaptive_jitter_ms: 0,
+        max_concurrent: 1,
+        max_retries: 1,
+        ..ThrottlePolicy::default()
+    };
+
+    let throttle = init_throttle(throttle_policy);
+
+    let client = ClientBuilder::new(reqwest::Client::new())
+        .with_arc(throttle)
+        .build();
+
+    let start_time = Instant::now();
+    let response = client.get(mock_server.uri()).send().await.unwrap();
+    let elapsed = start_time.elapsed();
+
+    assert_eq!(response.status(), 200);
+    assert!(
+        elapsed >= Duration::from_millis(900),
+        "Expected a ~1s Retry-After delay before retrying, but took only {elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_retry_after_can_be_ignored() {
+    let mock_server = MockServer::start().await;
+
+    let request_counter = Arc::new(AtomicUsize::new(0));
+    let counter_clone = request_counter.clone();
+
+    Mock::given(wiremock::matchers::method("GET"))
+        .respond_with(move |_: &wiremock::Request| {
+            if counter_clone.fetch_add(1, Ordering::SeqCst) == 0 {
+                ResponseTemplate::new(429).insert_header("Retry-After", "1")
+            } else {
+                ResponseTemplate::new(200)
+            }
+        })
+        .expect(2)
+        .mount(&mock_server)
+        .await;
+
+    let throttle_policy = ThrottlePolicy {
+        base_delay_ms: 0,
+        adaptive_jitter_ms: 0,
+        max_concurrent: 1,
+        max_retries: 1,
+        respect_retry_after: false,
+        ..ThrottlePolicy::default()
+    };
+
+    let throttle = init_throttle(throttle_policy);
+
+    let client = ClientBuilder::new(reqwest::Client::new())
+        .with_arc(throttle)
+        .build();
+
+    let start_time = Instant::now();
+    let response = client.get(mock_server.uri()).send().await.unwrap();
+    let elapsed = start_time.elapsed();
+
+    assert_eq!(response.status(), 200);
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "Expected Retry-After to be ignored, but took {elapsed:?}"
     );
 }
 
@@ -609,6 +744,7 @@ async fn test_init_cache_with_throttle() {
         adaptive_jitter_ms: 50, // Small random jitter
         max_concurrent: 1,      // Only allow 1 request at a time
         max_retries: 1,         // Allow 1 retry
+        ..ThrottlePolicy::default()
     };
 
     let (cache, throttle) = init_cache_with_throttle(&cache_path, cache_policy, throttle_policy);
@@ -725,6 +861,7 @@ async fn test_with_drive_arc_and_throttle() {
         adaptive_jitter_ms: 100, // Allow up to 100ms jitter
         max_concurrent: 1,       // Only allow 1 request at a time
         max_retries: 0,          // No retries needed
+        ..ThrottlePolicy::default()
     };
 
     let (cache, throttle) =
@@ -909,6 +1046,7 @@ async fn test_concurrent_requests_without_cache() {
         adaptive_jitter_ms: 0,
         max_concurrent,
         max_retries: 0,
+        ..ThrottlePolicy::default()
     };
 
     let (_, throttle) = init_cache_with_throttle(&cache_path, cache_policy, throttle_policy);
@@ -1007,6 +1145,7 @@ async fn test_throttling_respects_max_concurrent() {
         adaptive_jitter_ms: 0,
         max_concurrent,
         max_retries: 0,
+        ..ThrottlePolicy::default()
     };
 
     let (_, throttle) = init_cache_with_throttle(&cache_path, cache_policy, throttle_policy);
@@ -1108,6 +1247,7 @@ async fn test_throttle_policy_override() {
         adaptive_jitter_ms: 50, // Small random jitter
         max_concurrent: 1,      // Only allow 1 request at a time
         max_retries: 3,         // Default policy allows 3 retries
+        ..ThrottlePolicy::default()
     };
 
     let (_, throttle) = init_cache_with_throttle(&cache_path, cache_policy, throttle_policy);
@@ -1125,6 +1265,7 @@ async fn test_throttle_policy_override() {
         adaptive_jitter_ms: 50, // Same jitter
         max_concurrent: 1,      // Same concurrency
         max_retries: 1,         // Overriding retries (only 1 allowed)
+        ..ThrottlePolicy::default()
     };
 
     // Send request with the override
@@ -1197,6 +1338,7 @@ async fn test_per_request_cache_bypass_with_throttle_and_shared_store() {
         adaptive_jitter_ms: 0,
         max_concurrent: 1,
         max_retries: 0,
+        ..ThrottlePolicy::default()
     };
 
     let (cache, throttle) = init_cache_with_throttle(&cache_path, cache_policy, throttle_policy);
@@ -1259,6 +1401,7 @@ async fn test_per_request_cache_bust_refreshes_cached_value() {
         adaptive_jitter_ms: 0,
         max_concurrent: 1,
         max_retries: 0,
+        ..ThrottlePolicy::default()
     };
 
     let (cache, throttle) = init_cache_with_throttle(&cache_path, cache_policy, throttle_policy);
@@ -1322,6 +1465,7 @@ async fn test_init_client_with_cache_and_throttle() {
         adaptive_jitter_ms: 50, // Small random jitter
         max_concurrent: 1,      // Only allow 1 request at a time
         max_retries: 1,         // Allow 1 retry
+        ..ThrottlePolicy::default()
     };
 
     let (cache, throttle) = init_cache_with_throttle(&cache_path, cache_policy, throttle_policy);
@@ -1378,6 +1522,7 @@ async fn test_init_throttle_without_store_enforces_base_delay() {
         adaptive_jitter_ms: 0,
         max_concurrent: 1,
         max_retries: 0,
+        ..ThrottlePolicy::default()
     };
 
     let throttle = init_throttle(throttle_policy);
@@ -1434,6 +1579,7 @@ async fn test_init_throttle_without_store_retries_then_succeeds() {
         adaptive_jitter_ms: 0,
         max_concurrent: 1,
         max_retries: 2,
+        ..ThrottlePolicy::default()
     };
 
     let throttle = init_throttle(throttle_policy);
@@ -1451,7 +1597,8 @@ async fn test_init_throttle_without_store_retries_then_succeeds() {
     assert_eq!(response.text().await.unwrap(), "eventual success");
     assert_eq!(request_counter.load(Ordering::SeqCst), 3);
 
-    let min_expected = Duration::from_millis(700);
+    // 100ms initial delay + 100ms + 200ms exponential backoff.
+    let min_expected = Duration::from_millis(350);
     assert!(
         elapsed >= min_expected,
         "Retry/backoff delay was too short. Expected at least {:?}, got {:?}",

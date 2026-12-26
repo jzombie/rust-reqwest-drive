@@ -25,6 +25,7 @@ async fn main() {
         adaptive_jitter_ms: 50, // Small randomness to prevent bursts
         max_concurrent: 1,      // Allow 1 request at a time
         max_retries: 2,         // Allow up to 2 retries (3 total attempts)
+        ..ThrottlePolicy::default()
     };
 
     // Initialize middleware using an existing `DataStore`

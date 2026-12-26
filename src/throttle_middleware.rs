@@ -3,13 +3,71 @@ use crate::{
     cache_middleware::{CacheBust, CacheBypass},
 };
 use async_trait::async_trait;
-use http::Extensions;
+use http::{Extensions, HeaderMap};
 use rand::RngExt;
 use reqwest::{Request, Response};
 use reqwest_middleware::{Error, Middleware, Next};
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 use tokio::time::{Duration, sleep};
+
+/// Decides whether a failed attempt should be retried.
+///
+/// Implementations are installed on a [`ThrottlePolicy`] through
+/// [`RetryOn::Custom`]. It is automatically implemented for [`RetryFn`], so a
+/// plain closure can be used as well.
+pub trait RetryPredicate: Send + Sync + std::fmt::Debug {
+    /// Returns `true` if the attempt described by `result` should be retried.
+    ///
+    /// `result` is the outcome of the attempt: either a response (which may
+    /// carry a non-success status code) or a transport error.
+    fn should_retry(&self, result: &Result<Response, Error>) -> bool;
+}
+
+/// A [`RetryPredicate`] backed by a closure.
+#[derive(Clone)]
+pub struct RetryFn(Arc<dyn Fn(&Result<Response, Error>) -> bool + Send + Sync>);
+
+impl RetryFn {
+    /// Creates a new predicate from a closure.
+    pub fn new(f: impl Fn(&Result<Response, Error>) -> bool + Send + Sync + 'static) -> Self {
+        Self(Arc::new(f))
+    }
+}
+
+impl std::fmt::Debug for RetryFn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("RetryFn").finish_non_exhaustive()
+    }
+}
+
+impl RetryPredicate for RetryFn {
+    fn should_retry(&self, result: &Result<Response, Error>) -> bool {
+        (self.0)(result)
+    }
+}
+
+/// Controls which failed attempts are retried by [`DriveThrottleBackoff`].
+#[derive(Clone, Debug, Default)]
+pub enum RetryOn {
+    /// Retry every non-success response and every transport error.
+    #[default]
+    AnyFailure,
+    /// Retry only the attempts accepted by a custom [`RetryPredicate`].
+    Custom(RetryFn),
+}
+
+impl RetryOn {
+    fn should_retry(&self, result: &Result<Response, Error>) -> bool {
+        match self {
+            Self::AnyFailure => match result {
+                Ok(response) => !response.status().is_success(),
+                Err(_) => true,
+            },
+            Self::Custom(predicate) => predicate.should_retry(result),
+        }
+    }
+}
 
 /// Defines the throttling and backoff behavior for handling HTTP requests.
 ///
@@ -25,7 +83,8 @@ pub struct ThrottlePolicy {
     /// The maximum random jitter (in milliseconds) added to the backoff delay.
     ///
     /// This prevents synchronization issues when multiple clients are making requests,
-    /// reducing the likelihood of rate-limit collisions.
+    /// reducing the likelihood of rate-limit collisions. It is added to the
+    /// exponential backoff and on top of any `Retry-After` delay.
     pub adaptive_jitter_ms: u64,
 
     /// The maximum number of concurrent requests allowed at any given time.
@@ -39,6 +98,26 @@ pub struct ThrottlePolicy {
     /// If a request fails (e.g., due to a **server error or rate limiting**),
     /// it will be retried up to `max_retries` times with exponential backoff.
     pub max_retries: usize,
+
+    /// Which failed attempts are eligible for a retry.
+    ///
+    /// Defaults to [`RetryOn::AnyFailure`], which retries every non-success
+    /// response and every transport error. Use [`RetryOn::Custom`] to install
+    /// a [`RetryPredicate`] that matches your client's error semantics.
+    pub retry_on: RetryOn,
+
+    /// The base delay (in milliseconds) for the exponential backoff between retries.
+    ///
+    /// The delay before the first retry is `retry_backoff_ms`, doubling for
+    /// every subsequent retry. When `None`, [`Self::base_delay_ms`] is used.
+    pub retry_backoff_ms: Option<u64>,
+
+    /// Whether a `Retry-After` response header extends the backoff delay.
+    ///
+    /// When enabled (the default), the middleware waits at least as long as
+    /// the server asked for (either a number of seconds or an HTTP date)
+    /// before retrying a response that carries the header.
+    pub respect_retry_after: bool,
 }
 
 impl Default for ThrottlePolicy {
@@ -59,8 +138,61 @@ impl Default for ThrottlePolicy {
             adaptive_jitter_ms: 250, // Add up to 250ms random jitter
             max_concurrent: 5,       // Allow up to 5 concurrent requests
             max_retries: 3,          // Retry failed requests up to 3 times
+            retry_on: RetryOn::default(), // Retry any failure
+            retry_backoff_ms: None,  // Back off using `base_delay_ms`
+            respect_retry_after: true, // Honor `Retry-After` headers
         }
     }
+}
+
+impl ThrottlePolicy {
+    /// Returns whether the failed attempt should be retried.
+    fn should_retry(&self, result: &Result<Response, Error>) -> bool {
+        self.retry_on.should_retry(result)
+    }
+
+    /// Computes the delay before the next retry.
+    ///
+    /// The exponential backoff starts at one backoff base (see
+    /// [`Self::retry_backoff_ms`]) and doubles with every attempt, with up to
+    /// [`Self::adaptive_jitter_ms`] of random jitter on top. A `retry_after`
+    /// delay requested by the server extends the backoff to at least that long.
+    fn backoff_duration(&self, attempt: u32, retry_after: Option<Duration>) -> Duration {
+        let base = self.retry_backoff_ms.unwrap_or(self.base_delay_ms);
+        let exponent = attempt.saturating_sub(1);
+        let backoff = base.saturating_mul(2u64.saturating_pow(exponent));
+
+        let mut rng = rand::rng();
+        let jitter = rng.random_range(0..=self.adaptive_jitter_ms);
+        let mut delay = Duration::from_millis(backoff.saturating_add(jitter));
+
+        if let Some(retry_after) = retry_after {
+            // `Retry-After` is a lower bound; keep jittering on top of it so
+            // clients that were rate limited together do not retry in lockstep.
+            delay = delay.max(retry_after.saturating_add(Duration::from_millis(jitter)));
+        }
+
+        delay
+    }
+}
+
+/// Parses the delay requested by a `Retry-After` header.
+///
+/// Both forms defined by RFC 9110 are supported: a number of seconds
+/// (`Retry-After: 120`) and an HTTP date (`Retry-After: Wed, 21 Oct 2015 07:28:00 GMT`).
+/// Dates in the past yield a zero delay.
+fn retry_after_delay(headers: &HeaderMap) -> Option<Duration> {
+    let value = headers.get(http::header::RETRY_AFTER)?.to_str().ok()?.trim();
+
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(Duration::from_secs(seconds));
+    }
+
+    // IMF-fixdate uses `GMT`, which some RFC 2822 parsers reject; normalize it.
+    let normalized = value.replace(" GMT", " +0000");
+    let date = jiff::fmt::rfc2822::parse(&normalized).ok()?;
+    let delay = date.duration_since(&jiff::ZonedDateTime::now());
+    Some(Duration::try_from(delay).unwrap_or_default())
 }
 
 /// Implements a throttling and exponential backoff middleware for HTTP requests.
@@ -217,38 +349,32 @@ impl Middleware for DriveThrottleBackoff {
             let req_clone = req.try_clone().expect("Request cloning failed");
             let result = next.clone().run(req_clone, extensions).await;
 
-            match result {
-                Ok(resp) if resp.status().is_success() => return Ok(resp),
-                result if attempt >= policy.max_retries => return result,
-                _ => {
-                    attempt += 1;
-
-                    let backoff_duration = {
-                        let mut rng = rand::rng();
-                        Duration::from_millis(
-                            policy.base_delay_ms * 2u64.pow(attempt as u32)
-                                + rng.random_range(0..=policy.adaptive_jitter_ms),
-                        )
-                    };
-
-                    tracing::debug!(
-                        "Retry {}/{} for URL {} after {} ms",
-                        attempt,
-                        policy.max_retries,
-                        url,
-                        backoff_duration.as_millis()
-                    );
-
-                    sleep(backoff_duration).await;
-
-                    if attempt >= policy.max_retries {
-                        break;
-                    }
-                }
+            if !policy.should_retry(&result) || attempt >= policy.max_retries {
+                return result;
             }
-        }
 
-        next.run(req, extensions).await
+            attempt += 1;
+
+            let retry_after = if policy.respect_retry_after {
+                match &result {
+                    Ok(response) => retry_after_delay(response.headers()),
+                    Err(_) => None,
+                }
+            } else {
+                None
+            };
+            let backoff_duration = policy.backoff_duration(attempt as u32, retry_after);
+
+            tracing::debug!(
+                "Retry {}/{} for URL {} after {} ms",
+                attempt,
+                policy.max_retries,
+                url,
+                backoff_duration.as_millis()
+            );
+
+            sleep(backoff_duration).await;
+        }
     }
 }
 
@@ -265,6 +391,112 @@ mod tests {
         assert_eq!(policy.adaptive_jitter_ms, 250);
         assert_eq!(policy.max_concurrent, 5);
         assert_eq!(policy.max_retries, 3);
+        assert!(matches!(policy.retry_on, RetryOn::AnyFailure));
+        assert_eq!(policy.retry_backoff_ms, None);
+        assert!(policy.respect_retry_after);
+    }
+
+    #[test]
+    fn backoff_starts_at_one_base_and_doubles() {
+        let policy = ThrottlePolicy {
+            adaptive_jitter_ms: 0,
+            retry_backoff_ms: Some(100),
+            ..ThrottlePolicy::default()
+        };
+
+        assert_eq!(policy.backoff_duration(1, None), Duration::from_millis(100));
+        assert_eq!(policy.backoff_duration(2, None), Duration::from_millis(200));
+        assert_eq!(policy.backoff_duration(3, None), Duration::from_millis(400));
+    }
+
+    #[test]
+    fn backoff_defaults_to_base_delay() {
+        let policy = ThrottlePolicy {
+            base_delay_ms: 50,
+            adaptive_jitter_ms: 0,
+            ..ThrottlePolicy::default()
+        };
+
+        assert_eq!(policy.backoff_duration(1, None), Duration::from_millis(50));
+        assert_eq!(policy.backoff_duration(2, None), Duration::from_millis(100));
+    }
+
+    #[test]
+    fn retry_after_extends_but_never_shortens_backoff() {
+        let policy = ThrottlePolicy {
+            base_delay_ms: 500,
+            adaptive_jitter_ms: 0,
+            ..ThrottlePolicy::default()
+        };
+
+        assert_eq!(
+            policy.backoff_duration(1, Some(Duration::from_secs(3))),
+            Duration::from_secs(3)
+        );
+        assert_eq!(
+            policy.backoff_duration(2, Some(Duration::from_millis(1))),
+            Duration::from_millis(1000)
+        );
+    }
+
+    #[test]
+    fn retry_after_is_jittered() {
+        let policy = ThrottlePolicy {
+            adaptive_jitter_ms: 100,
+            ..ThrottlePolicy::default()
+        };
+
+        let delay = policy.backoff_duration(1, Some(Duration::from_secs(10)));
+        assert!(
+            delay >= Duration::from_secs(10) && delay <= Duration::from_millis(10_100),
+            "unexpected delay: {delay:?}"
+        );
+    }
+
+    #[test]
+    fn retry_after_parses_seconds() {
+        let mut headers = HeaderMap::new();
+        headers.insert(http::header::RETRY_AFTER, "120".parse().unwrap());
+
+        assert_eq!(retry_after_delay(&headers), Some(Duration::from_secs(120)));
+    }
+
+    #[test]
+    fn retry_after_parses_http_dates() {
+        let date = jiff::ZonedDateTime::now() + jiff::SignedDuration::from_secs(120);
+        let value = jiff::fmt::rfc2822::to_string(&date).unwrap();
+
+        // RFC 2822 uses a numeric offset; IMF-fixdate (HTTP) uses `GMT`.
+        for value in [value.clone(), value.replace("+0000", "GMT")] {
+            let mut headers = HeaderMap::new();
+            headers.insert(http::header::RETRY_AFTER, value.parse().unwrap());
+
+            let delay = retry_after_delay(&headers).expect("date should parse");
+            assert!(
+                delay >= Duration::from_secs(110) && delay <= Duration::from_secs(120),
+                "unexpected delay: {delay:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn retry_after_in_the_past_is_zero() {
+        let date = jiff::ZonedDateTime::now() - jiff::SignedDuration::from_secs(120);
+        let value = jiff::fmt::rfc2822::to_string(&date).unwrap();
+
+        let mut headers = HeaderMap::new();
+        headers.insert(http::header::RETRY_AFTER, value.parse().unwrap());
+
+        assert_eq!(retry_after_delay(&headers), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn retry_after_ignores_missing_or_invalid_values() {
+        assert_eq!(retry_after_delay(&HeaderMap::new()), None);
+
+        let mut headers = HeaderMap::new();
+        headers.insert(http::header::RETRY_AFTER, "soon".parse().unwrap());
+        assert_eq!(retry_after_delay(&headers), None);
     }
 
     #[tokio::test]
@@ -274,6 +506,7 @@ mod tests {
             adaptive_jitter_ms: 0,
             max_concurrent: 1,
             max_retries: 0,
+            ..ThrottlePolicy::default()
         }));
 
         // Force semaphore acquire to fail so we cover the map_err path.
