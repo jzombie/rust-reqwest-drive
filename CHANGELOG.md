@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/) and this project adheres to
  (or is loosely based on) Semantic Versioning.
 
-## [Unreleased]
+## [0.13.5-alpha.4] - 2026-12-26
 
 ### Added
 
@@ -21,6 +21,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 - Concurrency permits are released across retry backoff and `Retry-After` sleeps, so sleeping retries no longer starve the shared `max_concurrent` pool.
 - Requests with non-cloneable (streaming) bodies, and the final attempt of any request, are dispatched without cloning; streaming bodies run exactly once instead of panicking.
 - [Breaking] `ThrottlePolicy` gained the fields `retry_on`, `retry_backoff_ms`, `respect_retry_after`, `max_retry_after_ms`, and `max_backoff_ms`. Existing exhaustive struct literals must add `..ThrottlePolicy::default()` or use the new builders.
+
+### Contributors
+
+- Thanks to [@thedrow](https://github.com/thedrow) for collaborating on the configurable retry policy work in #65.
 
 ## [0.13.5-alpha.3] - 2026-12-24
 
