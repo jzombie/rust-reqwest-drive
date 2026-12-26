@@ -11,7 +11,7 @@ pub use cache_middleware::{CacheBust, CacheBypass, CachePolicy, DriveCache};
 
 mod throttle_middleware;
 pub use throttle_middleware::{
-    DriveThrottleBackoff, RetryFn, RetryOn, RetryPredicate, ThrottlePolicy,
+    DriveThrottleBackoff, RetryContext, RetryFn, RetryOn, RetryPredicate, ThrottlePolicy,
 };
 
 use simd_r_drive::DataStore;

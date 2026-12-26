@@ -16,6 +16,8 @@ bitcode = "0.6.9"
 bytes = "1.11.1"
 cache-manager = "0.6.0"
 http = "1.4.1"
+http-body-util = "0.1.5"
+httpdate = "1.0.4"
 jiff = "1.0.3"
 rand = "0.10.1"
 reqwest = "0.13.5"
@@ -33,6 +35,7 @@ bitcode.workspace = true
 bytes.workspace = true
 cache-manager = { workspace = true, features = ["process-scoped-cache"] }
 http.workspace = true
+httpdate.workspace = true
 jiff.workspace = true
 rand.workspace = true
 reqwest.workspace = true
@@ -42,6 +45,7 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+http-body-util.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 tracing-subscriber.workspace = true

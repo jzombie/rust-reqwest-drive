@@ -9,13 +9,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 
 ### Added
 
-- `ThrottlePolicy::retry_on` with the new `RetryOn` / `RetryPredicate` types: decide exactly which failed attempts are retried. The default (`RetryOn::AnyFailure`) keeps retrying every non-success response and transport error, while `RetryOn::Custom` accepts any predicate, including plain closures via `RetryFn`.
+- `ThrottlePolicy::retry_on` with the new `RetryOn` / `RetryPredicate` / `RetryContext` types: decide exactly which failed attempts are retried. The default (`RetryOn::AnyFailure`) keeps retrying every non-success response and transport error; `RetryOn::custom(...)` installs any `RetryPredicate` struct, `RetryOn::custom_fn(...)` takes a closure, and `RetryOn::Transient` retries only idempotent methods on transient failures (`408`/`429`/`502`/`503`/`504` and transport errors). Predicates receive the original request (for idempotency/header checks), the attempt index, and the attempt result, and are only consulted for failed attempts, never for 2xx responses.
 - `ThrottlePolicy::retry_backoff_ms`: configure the exponential backoff base independently of the pre-request `base_delay_ms`.
-- `ThrottlePolicy::respect_retry_after` (default `true`): a `Retry-After` response header (delay-seconds or HTTP date) extends the backoff before the next retry; the configured jitter is added on top so clients do not retry in lockstep.
+- `ThrottlePolicy::respect_retry_after` (default `true`): a `Retry-After` response header (strict ASCII `delay-seconds`, or an RFC 9110 HTTP date in IMF-fixdate / RFC 850 / `asctime` format) extends the backoff before the next retry; the configured jitter is added on top so clients do not retry in lockstep. Only `429` and `503` responses honour it.
+- `ThrottlePolicy::max_retry_after_ms` and `ThrottlePolicy::max_backoff_ms` (both default `Some(60_000)`): independent ceilings on the server-provided `Retry-After` delay and on the exponential backoff respectively, instead of stalling a request indefinitely; the retry waits for the larger capped value plus jitter, and either ceiling can be disabled with `None`.
+- Builder methods on `ThrottlePolicy` (`ThrottlePolicy::new()`, `.with_base_delay_ms(...)`, `.with_retry_on(...)`, `.with_max_retries(...)`, etc.) and `DriveThrottleBackoff::policy()`, so per-request overrides can clone the client's active policy and change single fields instead of silently resetting the rest via `..ThrottlePolicy::default()`.
 
 ### Changed
 
-- The retry backoff now starts at one backoff base for the first retry and doubles afterwards (previously the first retry waited two bases).
+- [Breaking] The retry backoff now starts at one backoff base for the first retry and doubles afterwards (previously the first retry waited two bases).
+- Concurrency permits are released across retry backoff and `Retry-After` sleeps, so sleeping retries no longer starve the shared `max_concurrent` pool.
+- Requests with non-cloneable (streaming) bodies, and the final attempt of any request, are dispatched without cloning; streaming bodies run exactly once instead of panicking.
+- [Breaking] `ThrottlePolicy` gained the fields `retry_on`, `retry_backoff_ms`, `respect_retry_after`, `max_retry_after_ms`, and `max_backoff_ms`. Existing exhaustive struct literals must add `..ThrottlePolicy::default()` or use the new builders.
 
 ## [0.13.5-alpha.3] - 2026-12-24
 

@@ -266,24 +266,41 @@ async fn main() {
 By default the throttle middleware retries every non-success response and every transport
 error, up to `max_retries` times, with exponential backoff plus random jitter. The backoff
 starts at `retry_backoff_ms` (falling back to `base_delay_ms`) and doubles with every retry.
-When a response carries a `Retry-After` header (seconds or HTTP date), the middleware waits
-at least that long (plus jitter) before retrying; disable this with `respect_retry_after: false`.
+Successful (2xx) responses are always returned immediately: predicates are only ever
+consulted about *failed* attempts. The concurrency permit is released while a retry sleeps,
+so backing-off requests do not starve unrelated ones. Requests with non-cloneable streaming
+bodies are dispatched exactly once (no retry) rather than failing.
 
-To retry only what your client considers retryable, install a custom predicate:
+When a `429` or `503` response carries a `Retry-After` header (delay-seconds, or an HTTP
+date in IMF-fixdate / RFC 850 / `asctime` format), the middleware waits at least that long
+before retrying; disable this with `respect_retry_after: false`. The two ceilings are
+independent: `max_backoff_ms` (default 60s) caps the exponential backoff, and
+`max_retry_after_ms` (default 60s) caps the server-provided `Retry-After` delay. The retry
+waits for the larger capped value, plus jitter on top. Set either to `None` to disable its
+cap: `max_retry_after_ms: None` honours `Retry-After` unbounded regardless of
+`max_backoff_ms`.
+
+To retry only what your client considers retryable, install a custom predicate: a closure
+with `RetryOn::custom_fn`, or any [`RetryPredicate`](https://docs.rs/reqwest-drive) struct
+with `RetryOn::custom`. The predicate receives a `RetryContext` with the original request
+(so you can check idempotency, e.g. `ctx.request.method().is_idempotent()`), the attempt
+index, and the attempt's result. `RetryOn::Transient` is a built-in predicate that retries
+only idempotent methods on transient failures (`408`/`429`/`502`/`503`/`504` responses and
+transport errors):
 
 ```rust
-use reqwest_drive::{RetryFn, RetryOn, ThrottlePolicy, init_throttle};
+use reqwest_drive::{RetryOn, ThrottlePolicy, init_throttle};
 use reqwest_middleware::ClientBuilder;
 
 #[tokio::main]
 async fn main() {
     let throttle = init_throttle(ThrottlePolicy {
-        retry_on: RetryOn::Custom(RetryFn::new(|result| {
-            result
+        retry_on: RetryOn::custom_fn(|ctx| {
+            ctx.result
                 .as_ref()
                 .map(|response| response.status().is_server_error())
                 .unwrap_or(true)
-        })),
+        }),
         ..ThrottlePolicy::default()
     });
 
@@ -324,17 +341,19 @@ async fn main() {
 
     let client = ClientBuilder::new(reqwest::Client::new())
         .with_arc(cache)
-        .with_arc(throttle)
+        .with_arc(throttle.clone())
         .build();
 
-    // Define a custom throttle policy for this request
-    let custom_throttle_policy = ThrottlePolicy {
-        base_delay_ms: 50,      // Lower base delay for this request
-        adaptive_jitter_ms: 25, // Less jitter
-        max_concurrent: 1,      // Allow only 1 concurrent request
-        max_retries: 1,         // Only retry once
-        ..ThrottlePolicy::default()
-    };
+    // Define a custom throttle policy for this request by overriding only
+    // the fields you mean to change. Cloning `throttle.policy()` (rather
+    // than `..ThrottlePolicy::default()`) inherits the client's `retry_on`,
+    // backoff base, `Retry-After` handling, and caps.
+    let custom_throttle_policy = throttle
+        .policy()
+        .clone()
+        .with_base_delay_ms(50)     // Lower base delay for this request
+        .with_adaptive_jitter_ms(25) // Less jitter
+        .with_max_retries(1);        // Only retry once
 
     // Apply the custom throttle policy **only** for this request
     let mut request = client.get("https://httpbin.org/status/429");
