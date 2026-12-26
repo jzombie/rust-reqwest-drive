@@ -141,6 +141,7 @@ async fn main() {
             adaptive_jitter_ms: 100,
             max_concurrent: 2,
             max_retries: 3,
+            ..ThrottlePolicy::default()
         }
     );
 
@@ -176,6 +177,7 @@ async fn main() {
             adaptive_jitter_ms: 100,
             max_concurrent: 2,
             max_retries: 3,
+            ..ThrottlePolicy::default()
         },
     )
     .expect("init process-scoped cache + throttle");
@@ -204,6 +206,7 @@ async fn main() {
         adaptive_jitter_ms: 100,
         max_concurrent: 2,
         max_retries: 3,
+        ..ThrottlePolicy::default()
     });
 
     let client = ClientBuilder::new(reqwest::Client::new())
@@ -236,10 +239,11 @@ async fn main() {
     };
 
     let throttle_policy = ThrottlePolicy {
-        base_delay_ms: 100,     // 100ms delay before retrying
+        base_delay_ms: 100,     // 100ms initial delay and backoff base
         adaptive_jitter_ms: 50, // Add jitter to avoid request bursts
         max_concurrent: 2,      // Allow 2 concurrent requests
         max_retries: 2,         // Retry up to 2 times on failure
+        ..ThrottlePolicy::default()
     };
 
     let temp_dir = tempdir().unwrap();
@@ -254,6 +258,40 @@ async fn main() {
     // Perform a request using the client
     let response = client.get("https://httpbin.org/get").send().await.unwrap();
     println!("Response status: {}", response.status());
+}
+```
+
+### Retry Behavior
+
+By default the throttle middleware retries every non-success response and every transport
+error, up to `max_retries` times, with exponential backoff plus random jitter. The backoff
+starts at `retry_backoff_ms` (falling back to `base_delay_ms`) and doubles with every retry.
+When a response carries a `Retry-After` header (seconds or HTTP date), the middleware waits
+at least that long (plus jitter) before retrying; disable this with `respect_retry_after: false`.
+
+To retry only what your client considers retryable, install a custom predicate:
+
+```rust
+use reqwest_drive::{RetryFn, RetryOn, ThrottlePolicy, init_throttle};
+use reqwest_middleware::ClientBuilder;
+
+#[tokio::main]
+async fn main() {
+    let throttle = init_throttle(ThrottlePolicy {
+        retry_on: RetryOn::Custom(RetryFn::new(|result| {
+            result
+                .as_ref()
+                .map(|response| response.status().is_server_error())
+                .unwrap_or(true)
+        })),
+        ..ThrottlePolicy::default()
+    });
+
+    let client = ClientBuilder::new(reqwest::Client::new())
+        .with_arc(throttle)
+        .build();
+
+    let _ = client.get("https://httpbin.org/status/404").send().await;
 }
 ```
 
@@ -276,10 +314,11 @@ async fn main() {
         &cache_path,
         CachePolicy::default(),
         ThrottlePolicy {
-            base_delay_ms: 200,      // Default base delay
+            base_delay_ms: 200,      // Default initial delay and backoff base
             adaptive_jitter_ms: 100, // Default jitter
             max_concurrent: 2,       // Default concurrency
             max_retries: 3,          // Default retries
+            ..ThrottlePolicy::default()
         }
     );
 
@@ -294,6 +333,7 @@ async fn main() {
         adaptive_jitter_ms: 25, // Less jitter
         max_concurrent: 1,      // Allow only 1 concurrent request
         max_retries: 1,         // Only retry once
+        ..ThrottlePolicy::default()
     };
 
     // Apply the custom throttle policy **only** for this request
@@ -425,6 +465,7 @@ async fn main() {
         adaptive_jitter_ms: 50,  // Add jitter to prevent synchronization issues
         max_concurrent: 1,       // Allow only 1 concurrent request
         max_retries: 2,          // Number of retries before failing
+        ..ThrottlePolicy::default()
     };
 
     // Creates throttle middleware only (no cache/data store)

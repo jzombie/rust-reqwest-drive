@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/) and this project adheres to
  (or is loosely based on) Semantic Versioning.
 
+## [Unreleased]
+
+### Added
+
+- `ThrottlePolicy::retry_on` with the new `RetryOn` / `RetryPredicate` types: decide exactly which failed attempts are retried. The default (`RetryOn::AnyFailure`) keeps retrying every non-success response and transport error, while `RetryOn::Custom` accepts any predicate, including plain closures via `RetryFn`.
+- `ThrottlePolicy::retry_backoff_ms`: configure the exponential backoff base independently of the pre-request `base_delay_ms`.
+- `ThrottlePolicy::respect_retry_after` (default `true`): a `Retry-After` response header (delay-seconds or HTTP date) extends the backoff before the next retry; the configured jitter is added on top so clients do not retry in lockstep.
+
+### Changed
+
+- The retry backoff now starts at one backoff base for the first retry and doubles afterwards (previously the first retry waited two bases).
+
 ## [0.13.5-alpha.3] - 2026-12-24
 
 ### Added

@@ -22,6 +22,7 @@ async fn main() {
         adaptive_jitter_ms: 50, // Add randomness to prevent bursts
         max_concurrent: 1,      // Allow 1 request at a time
         max_retries: 2,         // Allow 2 retries (3 total attempts)
+        ..ThrottlePolicy::default()
     };
 
     // Initialize Middleware
