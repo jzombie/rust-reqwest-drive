@@ -1,7 +1,7 @@
 use reqwest_drive::{
-    CacheBust, CacheBypass, CachePolicy, ThrottlePolicy, init_cache, init_cache_process_scoped,
-    init_cache_process_scoped_with_throttle, init_cache_with_drive,
-    init_cache_with_drive_and_throttle, init_cache_with_throttle,
+    CacheBust, CacheBypass, CachePolicy, RetryContext, RetryOn, RetryPredicate, ThrottlePolicy,
+    init_cache, init_cache_process_scoped, init_cache_process_scoped_with_throttle,
+    init_cache_with_drive, init_cache_with_drive_and_throttle, init_cache_with_throttle,
     init_client_with_cache_and_throttle, init_throttle,
 };
 use reqwest_middleware::ClientBuilder;
@@ -160,6 +160,7 @@ async fn test_init_cache_process_scoped_with_throttle() {
             adaptive_jitter_ms: 0,
             max_concurrent: 1,
             max_retries: 0,
+            ..ThrottlePolicy::default()
         },
     )
     .expect("failed to initialize process-scoped cache with throttle");
@@ -317,6 +318,7 @@ async fn test_throttling_behavior() {
         adaptive_jitter_ms: 100, // Allow up to 100ms jitter
         max_concurrent: 1,       // Only allow 1 request at a time
         max_retries: 0,          // No retries needed
+        ..ThrottlePolicy::default()
     };
 
     let (_, throttle) = init_cache_with_throttle(&cache_path, cache_policy, throttle_policy);
@@ -449,6 +451,7 @@ async fn test_backoff_on_server_error() {
         adaptive_jitter_ms: 50, // Small random jitter
         max_concurrent: 1,      // Only allow 1 request at a time
         max_retries: 2,         // Allow up to 2 retries
+        ..ThrottlePolicy::default()
     };
 
     let (_, throttle) = init_cache_with_throttle(&cache_path, cache_policy, throttle_policy);
@@ -473,7 +476,7 @@ async fn test_backoff_on_server_error() {
         response.status()
     );
 
-    // Verify backoff delay was applied (exponential delay: ~200ms + jitter)
+    // Verify backoff delay was applied (exponential delay: ~100ms + ~200ms + jitter)
     let min_expected_delay = Duration::from_millis(200); // Minimum expected delay
     let max_expected_delay = Duration::from_millis(800); // Allow for jitter and retry overhead
 
@@ -526,6 +529,7 @@ async fn test_backoff_with_eventual_success() {
         adaptive_jitter_ms: 50, // Small random jitter
         max_concurrent: 1,      // Only allow 1 request at a time
         max_retries: 2,         // Allow 2 retries (3 total attempts)
+        ..ThrottlePolicy::default()
     };
 
     let (_, throttle) = init_cache_with_throttle(&cache_path, cache_policy, throttle_policy);
@@ -551,10 +555,10 @@ async fn test_backoff_with_eventual_success() {
     );
 
     // Expected minimum total delay:
-    // 1st retry delay = ~200ms
-    // 2nd retry delay = ~400ms
-    // (Total: ~600ms)
-    let min_expected_delay = Duration::from_millis(500); // Slightly relaxed
+    // 1st retry delay = ~100ms
+    // 2nd retry delay = ~200ms
+    // (Total: ~300ms, plus the initial 100ms request delay)
+    let min_expected_delay = Duration::from_millis(300); // Slightly relaxed
     let max_expected_delay = Duration::from_millis(1200); // Allow for jitter
 
     // Ensure total delay falls within expected range
@@ -579,6 +583,607 @@ async fn test_backoff_with_eventual_success() {
         "Expected exactly 3 requests (2 failures + 1 success), but got {}",
         request_counter.load(Ordering::SeqCst)
     );
+}
+
+#[tokio::test]
+async fn test_custom_retry_predicate_limits_retries() {
+    let mock_server = MockServer::start().await;
+
+    // A 404 is a client error and the predicate below only retries server
+    // errors and transport failures, so exactly one request must be made.
+    Mock::given(wiremock::matchers::method("GET"))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    let throttle_policy = ThrottlePolicy {
+        base_delay_ms: 1,
+        adaptive_jitter_ms: 0,
+        max_concurrent: 1,
+        max_retries: 3,
+        retry_on: RetryOn::custom_fn(|ctx| {
+            ctx.result
+                .as_ref()
+                .map(|response| response.status().is_server_error())
+                .unwrap_or(true)
+        }),
+        ..ThrottlePolicy::default()
+    };
+
+    let throttle = init_throttle(throttle_policy);
+
+    let client = ClientBuilder::new(reqwest::Client::new())
+        .with_arc(throttle)
+        .build();
+
+    let response = client
+        .get(format!("{}/client-error", mock_server.uri()))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), 404);
+}
+
+#[tokio::test]
+async fn test_retry_after_header_extends_backoff() {
+    let mock_server = MockServer::start().await;
+
+    let request_counter = Arc::new(AtomicUsize::new(0));
+    let counter_clone = request_counter.clone();
+
+    // First request is rate limited with a 1s `Retry-After`, the second succeeds.
+    Mock::given(wiremock::matchers::method("GET"))
+        .respond_with(move |_: &wiremock::Request| {
+            if counter_clone.fetch_add(1, Ordering::SeqCst) == 0 {
+                ResponseTemplate::new(429).insert_header("Retry-After", "1")
+            } else {
+                ResponseTemplate::new(200)
+            }
+        })
+        .expect(2)
+        .mount(&mock_server)
+        .await;
+
+    let throttle_policy = ThrottlePolicy {
+        base_delay_ms: 0,
+        adaptive_jitter_ms: 0,
+        max_concurrent: 1,
+        max_retries: 1,
+        ..ThrottlePolicy::default()
+    };
+
+    let throttle = init_throttle(throttle_policy);
+
+    let client = ClientBuilder::new(reqwest::Client::new())
+        .with_arc(throttle)
+        .build();
+
+    let start_time = Instant::now();
+    let response = client.get(mock_server.uri()).send().await.unwrap();
+    let elapsed = start_time.elapsed();
+
+    assert_eq!(response.status(), 200);
+    assert!(
+        elapsed >= Duration::from_millis(900),
+        "Expected a ~1s Retry-After delay before retrying, but took only {elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_retry_after_can_be_ignored() {
+    let mock_server = MockServer::start().await;
+
+    let request_counter = Arc::new(AtomicUsize::new(0));
+    let counter_clone = request_counter.clone();
+
+    Mock::given(wiremock::matchers::method("GET"))
+        .respond_with(move |_: &wiremock::Request| {
+            if counter_clone.fetch_add(1, Ordering::SeqCst) == 0 {
+                ResponseTemplate::new(429).insert_header("Retry-After", "1")
+            } else {
+                ResponseTemplate::new(200)
+            }
+        })
+        .expect(2)
+        .mount(&mock_server)
+        .await;
+
+    let throttle_policy = ThrottlePolicy {
+        base_delay_ms: 0,
+        adaptive_jitter_ms: 0,
+        max_concurrent: 1,
+        max_retries: 1,
+        respect_retry_after: false,
+        ..ThrottlePolicy::default()
+    };
+
+    let throttle = init_throttle(throttle_policy);
+
+    let client = ClientBuilder::new(reqwest::Client::new())
+        .with_arc(throttle)
+        .build();
+
+    let start_time = Instant::now();
+    let response = client.get(mock_server.uri()).send().await.unwrap();
+    let elapsed = start_time.elapsed();
+
+    assert_eq!(response.status(), 200);
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "Expected Retry-After to be ignored, but took {elapsed:?}"
+    );
+}
+
+/// A `RetryPredicate` implemented as a plain struct (not a closure), proving
+/// custom types can be installed via `RetryOn::custom`. It also records the
+/// context it saw, proving request/attempt data reaches the predicate.
+#[derive(Debug)]
+struct Retry503Only {
+    seen: Arc<Mutex<Vec<(String, usize)>>>,
+}
+
+impl RetryPredicate for Retry503Only {
+    fn should_retry(&self, ctx: &RetryContext<'_>) -> bool {
+        self.seen
+            .lock()
+            .unwrap()
+            .push((ctx.request.method().to_string(), ctx.attempt));
+        ctx.result
+            .as_ref()
+            .map(|response| response.status() == 503)
+            .unwrap_or(false)
+    }
+}
+
+#[tokio::test]
+async fn test_custom_predicate_struct_is_installed_and_sees_context() {
+    let mock_server = MockServer::start().await;
+    let counter = Arc::new(AtomicUsize::new(0));
+    let counter_clone = Arc::clone(&counter);
+
+    Mock::given(wiremock::matchers::method("GET"))
+        .respond_with(move |_: &wiremock::Request| {
+            if counter_clone.fetch_add(1, Ordering::SeqCst) == 0 {
+                ResponseTemplate::new(503)
+            } else {
+                ResponseTemplate::new(200)
+            }
+        })
+        .expect(2)
+        .mount(&mock_server)
+        .await;
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let throttle_policy = ThrottlePolicy {
+        base_delay_ms: 0,
+        adaptive_jitter_ms: 0,
+        max_concurrent: 1,
+        max_retries: 3,
+        retry_backoff_ms: Some(1),
+        retry_on: RetryOn::custom(Retry503Only {
+            seen: Arc::clone(&seen),
+        }),
+        ..ThrottlePolicy::default()
+    };
+
+    let throttle = init_throttle(throttle_policy);
+    let client = ClientBuilder::new(reqwest::Client::new())
+        .with_arc(throttle)
+        .build();
+
+    let response = client.get(mock_server.uri()).send().await.unwrap();
+
+    assert_eq!(response.status(), 200);
+    assert_eq!(counter.load(Ordering::SeqCst), 2);
+    assert_eq!(*seen.lock().unwrap(), vec![("GET".to_string(), 0)]);
+}
+
+#[tokio::test]
+async fn test_success_is_not_retried_even_if_predicate_always_agrees() {
+    #[derive(Debug)]
+    struct Always;
+
+    impl RetryPredicate for Always {
+        fn should_retry(&self, _ctx: &RetryContext<'_>) -> bool {
+            true
+        }
+    }
+
+    let mock_server = MockServer::start().await;
+
+    Mock::given(wiremock::matchers::method("GET"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    let throttle_policy = ThrottlePolicy {
+        base_delay_ms: 0,
+        adaptive_jitter_ms: 0,
+        max_concurrent: 1,
+        max_retries: 3,
+        retry_backoff_ms: Some(1),
+        retry_on: RetryOn::custom(Always),
+        ..ThrottlePolicy::default()
+    };
+
+    let throttle = init_throttle(throttle_policy);
+    let client = ClientBuilder::new(reqwest::Client::new())
+        .with_arc(throttle)
+        .build();
+
+    let response = client.get(mock_server.uri()).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+}
+
+#[tokio::test]
+async fn test_transient_retries_idempotent_only() {
+    let mock_server = MockServer::start().await;
+
+    let get_counter = Arc::new(AtomicUsize::new(0));
+    let get_counter_clone = Arc::clone(&get_counter);
+    Mock::given(wiremock::matchers::path("/transient"))
+        .and(wiremock::matchers::method("GET"))
+        .respond_with(move |_: &wiremock::Request| {
+            if get_counter_clone.fetch_add(1, Ordering::SeqCst) == 0 {
+                ResponseTemplate::new(503)
+            } else {
+                ResponseTemplate::new(200)
+            }
+        })
+        .expect(2)
+        .mount(&mock_server)
+        .await;
+
+    let post_counter = Arc::new(AtomicUsize::new(0));
+    let post_counter_clone = Arc::clone(&post_counter);
+    Mock::given(wiremock::matchers::path("/transient"))
+        .and(wiremock::matchers::method("POST"))
+        .respond_with(move |_: &wiremock::Request| {
+            post_counter_clone.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(503)
+        })
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    let throttle_policy = ThrottlePolicy {
+        base_delay_ms: 0,
+        adaptive_jitter_ms: 0,
+        max_concurrent: 1,
+        max_retries: 3,
+        retry_backoff_ms: Some(1),
+        retry_on: RetryOn::Transient,
+        ..ThrottlePolicy::default()
+    };
+
+    let throttle = init_throttle(throttle_policy);
+    let client = ClientBuilder::new(reqwest::Client::new())
+        .with_arc(throttle)
+        .build();
+
+    // Idempotent GET: 503 is transient, so it is retried and then succeeds.
+    let response = client
+        .get(format!("{}/transient", mock_server.uri()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+
+    // Non-idempotent POST: 503 is not retried under `Transient`.
+    let response = client
+        .post(format!("{}/transient", mock_server.uri()))
+        .body("payload")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 503);
+
+    assert_eq!(get_counter.load(Ordering::SeqCst), 2);
+    assert_eq!(post_counter.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn test_transient_does_not_retry_redirect_errors() {
+    let mock_server = MockServer::start().await;
+
+    let counter = Arc::new(AtomicUsize::new(0));
+    let counter_clone = Arc::clone(&counter);
+
+    // Endless redirect loop back to itself.
+    Mock::given(wiremock::matchers::path("/loop"))
+        .and(wiremock::matchers::method("GET"))
+        .respond_with(move |_: &wiremock::Request| {
+            counter_clone.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(302).insert_header("Location", "/loop")
+        })
+        .mount(&mock_server)
+        .await;
+
+    // The inner client follows at most 2 redirects, so one attempt by the
+    // middleware produces 3 server hits (initial + 2 follows) before
+    // `reqwest` raises a redirect-policy error. `Transient` must not retry
+    // that deterministic error, however many retries remain.
+    let inner_client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::limited(2))
+        .build()
+        .unwrap();
+
+    let throttle_policy = ThrottlePolicy {
+        base_delay_ms: 0,
+        adaptive_jitter_ms: 0,
+        max_concurrent: 1,
+        max_retries: 3,
+        retry_backoff_ms: Some(1),
+        retry_on: RetryOn::Transient,
+        ..ThrottlePolicy::default()
+    };
+
+    let throttle = init_throttle(throttle_policy);
+    let client = ClientBuilder::new(inner_client).with_arc(throttle).build();
+
+    let error = client
+        .get(format!("{}/loop", mock_server.uri()))
+        .send()
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(&error, reqwest_middleware::Error::Reqwest(err) if err.is_redirect()),
+        "expected a redirect error, got: {error:?}"
+    );
+    assert_eq!(
+        counter.load(Ordering::SeqCst),
+        3,
+        "redirect error must not be retried by `Transient`"
+    );
+}
+
+#[tokio::test]
+async fn test_retry_backoff_ms_is_decoupled_from_base_delay() {
+    let mock_server = MockServer::start().await;
+    let counter = Arc::new(AtomicUsize::new(0));
+    let counter_clone = Arc::clone(&counter);
+
+    Mock::given(wiremock::matchers::method("GET"))
+        .respond_with(move |_: &wiremock::Request| {
+            if counter_clone.fetch_add(1, Ordering::SeqCst) < 2 {
+                ResponseTemplate::new(500)
+            } else {
+                ResponseTemplate::new(200)
+            }
+        })
+        .expect(3)
+        .mount(&mock_server)
+        .await;
+
+    // No pre-request delay, but retries back off from `retry_backoff_ms`:
+    // 100ms before retry 1 and 200ms before retry 2.
+    let throttle_policy = ThrottlePolicy {
+        base_delay_ms: 0,
+        adaptive_jitter_ms: 0,
+        max_concurrent: 1,
+        max_retries: 2,
+        retry_backoff_ms: Some(100),
+        ..ThrottlePolicy::default()
+    };
+
+    let throttle = init_throttle(throttle_policy);
+    let client = ClientBuilder::new(reqwest::Client::new())
+        .with_arc(throttle)
+        .build();
+
+    let start = Instant::now();
+    let response = client.get(mock_server.uri()).send().await.unwrap();
+    let elapsed = start.elapsed();
+
+    assert_eq!(response.status(), 200);
+    assert_eq!(counter.load(Ordering::SeqCst), 3);
+    assert!(
+        elapsed >= Duration::from_millis(250),
+        "Expected retry backoff decoupled from a zero base delay, took only {elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_streaming_body_runs_once_without_panicking() {
+    use bytes::Bytes;
+    use http_body_util::Full;
+
+    let mock_server = MockServer::start().await;
+    let counter = Arc::new(AtomicUsize::new(0));
+    let counter_clone = Arc::clone(&counter);
+
+    Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(move |_: &wiremock::Request| {
+            counter_clone.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(500)
+        })
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    let throttle_policy = ThrottlePolicy {
+        base_delay_ms: 0,
+        adaptive_jitter_ms: 0,
+        max_concurrent: 1,
+        max_retries: 3,
+        retry_backoff_ms: Some(1),
+        ..ThrottlePolicy::default()
+    };
+
+    let throttle = init_throttle(throttle_policy);
+    let client = ClientBuilder::new(reqwest::Client::new())
+        .with_arc(throttle)
+        .build();
+
+    // `Body::wrap` produces a streaming (non-cloneable) body. It must be
+    // dispatched exactly once instead of panicking on `try_clone`, even
+    // though the 500 would otherwise be retryable.
+    let body = reqwest::Body::wrap(Full::new(Bytes::from_static(b"hello")));
+    let response = client
+        .post(mock_server.uri())
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), 500);
+    assert_eq!(counter.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn test_retry_after_sleep_releases_permit_and_is_clamped() {
+    let mock_server = MockServer::start().await;
+
+    let (first_hit_tx, mut first_hit_rx) = mpsc::channel::<()>(4);
+    let counter = Arc::new(AtomicUsize::new(0));
+    let counter_clone = Arc::clone(&counter);
+
+    // First hit: 429 asking for a 30s `Retry-After` (clamped to 1s by the
+    // policy below); the retry succeeds.
+    Mock::given(wiremock::matchers::path("/rate-limited"))
+        .and(wiremock::matchers::method("GET"))
+        .respond_with(move |_: &wiremock::Request| {
+            if counter_clone.fetch_add(1, Ordering::SeqCst) == 0 {
+                let _ = first_hit_tx.try_send(());
+                ResponseTemplate::new(429).insert_header("Retry-After", "30")
+            } else {
+                ResponseTemplate::new(200)
+            }
+        })
+        .expect(2)
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(wiremock::matchers::path("/other"))
+        .and(wiremock::matchers::method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("other"))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    // A single permit total: if the rate-limited request held its permit
+    // across the (clamped) 1s sleep, the unrelated request below could not
+    // run until the retry finished.
+    let throttle_policy = ThrottlePolicy {
+        base_delay_ms: 0,
+        adaptive_jitter_ms: 0,
+        max_concurrent: 1,
+        max_retries: 1,
+        retry_backoff_ms: Some(1),
+        max_retry_after_ms: Some(1_000),
+        max_backoff_ms: None,
+        ..ThrottlePolicy::default()
+    };
+
+    let throttle = init_throttle(throttle_policy);
+    let client = ClientBuilder::new(reqwest::Client::new())
+        .with_arc(throttle)
+        .build();
+
+    let rate_limited_url = format!("{}/rate-limited", mock_server.uri());
+    let client_clone = client.clone();
+    let rate_limited_task =
+        tokio::spawn(async move { client_clone.get(&rate_limited_url).send().await.unwrap() });
+
+    // Wait until the server has seen the first (429) attempt.
+    first_hit_rx.recv().await.unwrap();
+
+    let start = Instant::now();
+    let other = client
+        .get(format!("{}/other", mock_server.uri()))
+        .send()
+        .await
+        .unwrap();
+    let other_elapsed = start.elapsed();
+
+    assert_eq!(other.status(), 200);
+    assert!(
+        other_elapsed < Duration::from_millis(400),
+        "Unrelated request waited {other_elapsed:?} behind a Retry-After sleep; \
+         the permit must be released during backoff"
+    );
+
+    let retried = rate_limited_task.await.unwrap();
+    assert_eq!(retried.status(), 200);
+    assert_eq!(counter.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn test_concurrent_requests_are_paced_by_base_delay() {
+    let mock_server = MockServer::start().await;
+
+    // Server-observed arrival timestamps, in arrival order.
+    let arrivals = Arc::new(Mutex::new(Vec::<std::time::Instant>::new()));
+    let arrivals_clone = Arc::clone(&arrivals);
+
+    Mock::given(wiremock::matchers::method("GET"))
+        .respond_with(move |_: &wiremock::Request| {
+            arrivals_clone
+                .lock()
+                .unwrap()
+                .push(std::time::Instant::now());
+            ResponseTemplate::new(200).set_body_string("paced")
+        })
+        .expect(3)
+        .mount(&mock_server)
+        .await;
+
+    let throttle_policy = ThrottlePolicy {
+        base_delay_ms: 100,
+        adaptive_jitter_ms: 0,
+        max_concurrent: 1,
+        max_retries: 0,
+        ..ThrottlePolicy::default()
+    };
+
+    let throttle = init_throttle(throttle_policy);
+    let client = ClientBuilder::new(reqwest::Client::new())
+        .with_arc(throttle)
+        .build();
+
+    let barrier = Arc::new(Barrier::new(3));
+    let start = std::time::Instant::now();
+
+    let mut handles = Vec::new();
+    for i in 0..3 {
+        let client = client.clone();
+        let barrier = Arc::clone(&barrier);
+        let url = format!("{}/paced-{}", mock_server.uri(), i);
+        handles.push(tokio::spawn(async move {
+            barrier.wait().await;
+            let response = client.get(&url).send().await.unwrap();
+            assert_eq!(response.status(), 200);
+            assert_eq!(response.text().await.unwrap(), "paced");
+        }));
+    }
+
+    for handle in handles {
+        handle.await.unwrap();
+    }
+    let elapsed = start.elapsed();
+
+    // Each request pays `base_delay_ms` while holding the single permit, so
+    // the three dispatches are serialised at ~100ms intervals rather than
+    // bursting through back-to-back after one parallel sleep.
+    assert!(
+        elapsed >= Duration::from_millis(270),
+        "Expected at least 270ms for 3 paced requests, took {elapsed:?}"
+    );
+
+    let arrivals = arrivals.lock().unwrap();
+    assert_eq!(arrivals.len(), 3);
+    for window in arrivals.windows(2) {
+        let spacing = window[1].duration_since(window[0]);
+        assert!(
+            spacing >= Duration::from_millis(90),
+            "Server arrivals spaced only {spacing:?} apart; \
+             base_delay pacing must happen inside the permit"
+        );
+    }
 }
 
 #[tokio::test]
@@ -609,6 +1214,7 @@ async fn test_init_cache_with_throttle() {
         adaptive_jitter_ms: 50, // Small random jitter
         max_concurrent: 1,      // Only allow 1 request at a time
         max_retries: 1,         // Allow 1 retry
+        ..ThrottlePolicy::default()
     };
 
     let (cache, throttle) = init_cache_with_throttle(&cache_path, cache_policy, throttle_policy);
@@ -725,6 +1331,7 @@ async fn test_with_drive_arc_and_throttle() {
         adaptive_jitter_ms: 100, // Allow up to 100ms jitter
         max_concurrent: 1,       // Only allow 1 request at a time
         max_retries: 0,          // No retries needed
+        ..ThrottlePolicy::default()
     };
 
     let (cache, throttle) =
@@ -909,6 +1516,7 @@ async fn test_concurrent_requests_without_cache() {
         adaptive_jitter_ms: 0,
         max_concurrent,
         max_retries: 0,
+        ..ThrottlePolicy::default()
     };
 
     let (_, throttle) = init_cache_with_throttle(&cache_path, cache_policy, throttle_policy);
@@ -1007,6 +1615,7 @@ async fn test_throttling_respects_max_concurrent() {
         adaptive_jitter_ms: 0,
         max_concurrent,
         max_retries: 0,
+        ..ThrottlePolicy::default()
     };
 
     let (_, throttle) = init_cache_with_throttle(&cache_path, cache_policy, throttle_policy);
@@ -1108,6 +1717,7 @@ async fn test_throttle_policy_override() {
         adaptive_jitter_ms: 50, // Small random jitter
         max_concurrent: 1,      // Only allow 1 request at a time
         max_retries: 3,         // Default policy allows 3 retries
+        ..ThrottlePolicy::default()
     };
 
     let (_, throttle) = init_cache_with_throttle(&cache_path, cache_policy, throttle_policy);
@@ -1119,13 +1729,11 @@ async fn test_throttle_policy_override() {
     let url = format!("{}/test-throttle-override", mock_server.uri());
     let start_time = std::time::Instant::now();
 
-    // Override Throttle Policy for this specific request (Max 1 retry)
-    let custom_throttle = ThrottlePolicy {
-        base_delay_ms: 100,     // Same base delay
-        adaptive_jitter_ms: 50, // Same jitter
-        max_concurrent: 1,      // Same concurrency
-        max_retries: 1,         // Overriding retries (only 1 allowed)
-    };
+    // Override Throttle Policy for this specific request (Max 1 retry).
+    // Derive it from the client's active policy so `retry_on`,
+    // `retry_backoff_ms`, `respect_retry_after`, and the backoff caps are
+    // inherited instead of being reset to `ThrottlePolicy::default()`.
+    let custom_throttle = throttle.policy().clone().with_max_retries(1);
 
     // Send request with the override
     let mut request = client.get(&url);
@@ -1197,6 +1805,7 @@ async fn test_per_request_cache_bypass_with_throttle_and_shared_store() {
         adaptive_jitter_ms: 0,
         max_concurrent: 1,
         max_retries: 0,
+        ..ThrottlePolicy::default()
     };
 
     let (cache, throttle) = init_cache_with_throttle(&cache_path, cache_policy, throttle_policy);
@@ -1259,6 +1868,7 @@ async fn test_per_request_cache_bust_refreshes_cached_value() {
         adaptive_jitter_ms: 0,
         max_concurrent: 1,
         max_retries: 0,
+        ..ThrottlePolicy::default()
     };
 
     let (cache, throttle) = init_cache_with_throttle(&cache_path, cache_policy, throttle_policy);
@@ -1322,6 +1932,7 @@ async fn test_init_client_with_cache_and_throttle() {
         adaptive_jitter_ms: 50, // Small random jitter
         max_concurrent: 1,      // Only allow 1 request at a time
         max_retries: 1,         // Allow 1 retry
+        ..ThrottlePolicy::default()
     };
 
     let (cache, throttle) = init_cache_with_throttle(&cache_path, cache_policy, throttle_policy);
@@ -1378,6 +1989,7 @@ async fn test_init_throttle_without_store_enforces_base_delay() {
         adaptive_jitter_ms: 0,
         max_concurrent: 1,
         max_retries: 0,
+        ..ThrottlePolicy::default()
     };
 
     let throttle = init_throttle(throttle_policy);
@@ -1434,6 +2046,7 @@ async fn test_init_throttle_without_store_retries_then_succeeds() {
         adaptive_jitter_ms: 0,
         max_concurrent: 1,
         max_retries: 2,
+        ..ThrottlePolicy::default()
     };
 
     let throttle = init_throttle(throttle_policy);
@@ -1451,7 +2064,8 @@ async fn test_init_throttle_without_store_retries_then_succeeds() {
     assert_eq!(response.text().await.unwrap(), "eventual success");
     assert_eq!(request_counter.load(Ordering::SeqCst), 3);
 
-    let min_expected = Duration::from_millis(700);
+    // 100ms initial delay + 100ms + 200ms exponential backoff.
+    let min_expected = Duration::from_millis(350);
     assert!(
         elapsed >= min_expected,
         "Retry/backoff delay was too short. Expected at least {:?}, got {:?}",

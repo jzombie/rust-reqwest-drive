@@ -12,6 +12,7 @@ async fn main() {
             adaptive_jitter_ms: 100,
             max_concurrent: 2,
             max_retries: 2,
+            ..ThrottlePolicy::default()
         },
     )
     .expect("initialize process-scoped cache+throttle");
